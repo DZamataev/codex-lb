@@ -82,8 +82,6 @@ async def test_api_not_found_returns_dashboard_payload(async_client):
         pytest.param("/v1/", id="v1-trailing-slash"),
         pytest.param("/v1/does-not-exist", id="v1-child"),
         pytest.param("/backend-api", id="backend-api-root"),
-        pytest.param("/backend-api/", id="backend-api-trailing-slash"),
-        pytest.param("/backend-api/does-not-exist", id="backend-api-child"),
     ],
 )
 async def test_exact_openai_root_error_envelope_matches_equivalent_paths(async_client, path):
@@ -95,6 +93,31 @@ async def test_exact_openai_root_error_envelope_matches_equivalent_paths(async_c
             "message": "Not Found",
             "type": "invalid_request_error",
             "code": "not_found",
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/backend-api/", id="backend-api-trailing-slash"),
+        pytest.param("/backend-api/does-not-exist", id="backend-api-child"),
+    ],
+)
+async def test_backend_relay_paths_require_a_chatgpt_bearer(async_client, path):
+    """The relay owns unclaimed `/backend-api/*` reads, so a caller without a
+    ChatGPT bearer is refused with the OpenAI auth envelope before any relay
+    attempt; `/backend-api` itself stays an unknown root (404 above)."""
+
+    response = await async_client.get(path)
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "error": {
+            "message": "Missing ChatGPT token in Authorization header",
+            "type": "authentication_error",
+            "code": "invalid_api_key",
         }
     }
 
