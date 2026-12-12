@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
 from typing import Final
@@ -53,7 +52,7 @@ class BackendRelayResponse:
 async def lease_backend_relay_session() -> AsyncGenerator[aiohttp.ClientSession]:
     """Open a cookie-free HTTP session so relay callers never share cookies."""
     settings = get_settings()
-    socks_config = _socks_proxy_config(os.environ)
+    socks_config = _socks_proxy_config()
     connector = _build_pooled_connector(settings, _shared_ssl_context(), socks_config)
     async with aiohttp.ClientSession(
         connector=connector,
