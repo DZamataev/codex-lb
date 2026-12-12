@@ -36,13 +36,15 @@ def _request(token: str, account_id: str | None = "personal-account") -> Request
     )
 
 
-def test_proof_key_hashes_the_bearer_and_the_presented_account() -> None:
-    key = wham_usage_proof_key("personal-token", "personal-account")
+def test_proof_key_hashes_the_bearer_the_presented_account_and_the_mode() -> None:
+    key = wham_usage_proof_key("personal-token", "personal-account", pooled=False)
 
     assert "personal-token" not in key
-    assert key == wham_usage_proof_key("personal-token", "personal-account")
-    assert key != wham_usage_proof_key("personal-token", "other-account")
-    assert key != wham_usage_proof_key("other-token", "personal-account")
+    assert key == wham_usage_proof_key("personal-token", "personal-account", pooled=False)
+    assert key != wham_usage_proof_key("personal-token", "other-account", pooled=False)
+    assert key != wham_usage_proof_key("other-token", "personal-account", pooled=False)
+    # Pooled and foreign proofs never share an entry, even for the same tuple.
+    assert key != wham_usage_proof_key("personal-token", "personal-account", pooled=True)
 
 
 @pytest.mark.asyncio

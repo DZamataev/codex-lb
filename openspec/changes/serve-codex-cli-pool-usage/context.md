@@ -41,11 +41,18 @@ its own dependency:
 3. `chatgpt-account-id` is optional. When it resolves to an active pooled
    account the bearer is proved against that account's own upstream route and
    passes the same workspace-status check as `/api/codex/usage`; otherwise (or
-   when the header is absent) direct egress is used.
-4. Every ChatGPT bearer is proved through the same 60 s cache, keyed by a hash
-   of the bearer and `chatgpt-account-id`. The proof issues one `fetch_usage`
-   call with no retries. 200 is enough to answer; 401/403 map to 401, 429 to
-   429, other upstream failures and pooled route-resolution failures to 502.
+   when the header is absent) direct egress is used. An account the active
+   lookup does not find (unknown, paused, deactivated) is proved as a foreign
+   bearer: auth-share deliberately shares paused accounts, so answering 401
+   there would break the nodes' limits card when the operator pauses one.
+4. Every ChatGPT bearer is proved through the same 60 s cache. The key is a
+   digest of the proof mode (pooled or foreign), the bearer and
+   `chatgpt-account-id`, so a proof made before a membership change cannot
+   answer a poll after it (or join its in-flight work). The proof calls
+   `fetch_usage` with no retry budget (`max_retries=0`); transport-level proxy
+   endpoint failover after dispatch is unchanged. 200 is enough to answer;
+   401/403 map to 401, 429 to 429, other upstream failures and pooled
+   route-resolution failures to 502.
 
 Since the auth-share feature (2026-12-09) the operator's nodes present the
 pool account's own token, so the pooled branch is the normal case, not an
@@ -60,13 +67,15 @@ intentional: the token proves "a real Codex client", and the numbers are
 always the pool's aggregate, never the caller's account. The cost is one
 upstream usage call the first time a credential is seen, then at most one per
 minute: successes live in a process-local 60 s / 1024-entry cache keyed by a
-hash of the bearer and `chatgpt-account-id`, concurrent identical proofs share
-one call, failures are never cached, and the proof itself issues one request
-without retries. A token revoked while its proof is still cached keeps
-answering from the pool until that proof expires. The alternative (requiring
-pool membership) makes the feature impossible for a personal login; the
-alternative of a new opt-in setting adds a required setup step for exactly the
-users this serves, which `PRINCIPLES.md` P1 forbids.
+hash of the proof mode, the bearer and `chatgpt-account-id`, concurrent
+identical proofs share one call, failures are never cached, and the proof
+itself spends one usage-client attempt with no retry budget (`max_retries=0`)
+while transport-level proxy endpoint failover is unchanged. A token revoked
+while its proof is still cached keeps answering from the pool until that proof
+expires. The alternative (requiring pool membership) makes the feature
+impossible for a personal login; the alternative of a new opt-in setting adds a
+required setup step for exactly the users this serves, which `PRINCIPLES.md` P1
+forbids.
 
 `/api/codex/usage` keeps its stricter pooled-account requirement. It is not
 relaxed by this change.
@@ -146,13 +155,16 @@ below take the pooled branch:
 2. The same call 20 s later → 200 from the proof cache, no upstream request.
 
 A failed proof (401/403, 429, 5xx) is not cached, so the next poll reaches
-upstream again.
+upstream again. The key includes the proof mode, so if the account is added to
+or removed from the pool within the TTL the next poll runs the proof for the
+new mode instead of reusing the old one.
 
 ## Failure modes
 
 - Upstream unreachable → 502; the CLI keeps its last snapshot.
-- Upstream 429 → 429; the CLI backs off. The proof does not retry, so a 429
-  costs one upstream request, not three.
+- Upstream 429 → 429; the CLI backs off. The proof sets `max_retries=0`, so a
+  429 costs one usage-client attempt, not three; transport-level proxy endpoint
+  failover after dispatch is unchanged.
 - Empty pool → 200 with `plan_type: "guest"` and no windows.
 - A bearer revoked while its proof is cached → 200 (pool numbers) until the
   60 s proof expires, then 401 on the next read. The window is bounded by the

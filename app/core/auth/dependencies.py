@@ -742,8 +742,10 @@ async def validate_wham_usage_identity(request: Request) -> ApiKeyData | None:
     ``codex app-server`` asks ``{chatgpt_base_url}/wham/usage`` with the ChatGPT
     bearer from its own ``auth.json``. A pooled ``chatgpt-account-id`` proves
     the bearer against that account's upstream route; anything else is proved by
-    one direct upstream call. Both proofs are cached for 60 s, so the CLI's
-    periodic limits poll does not spend an upstream request every time.
+    one direct upstream call. Both proofs are cached for 60 s under a key that
+    includes the mode, so a membership change cannot reuse the wrong proof and
+    the CLI's periodic limits poll does not spend an upstream request every
+    time.
     """
 
     token = _extract_bearer_token(request.headers.get("Authorization"))
@@ -755,23 +757,26 @@ async def validate_wham_usage_identity(request: Request) -> ApiKeyData | None:
 
     raw_account_id = request.headers.get("chatgpt-account-id")
     account_id = raw_account_id.strip() if raw_account_id else ""
+    # Membership is decided before the cache lookup and is part of the key, so
+    # a foreign proof cannot answer a later pooled poll (or join its flight).
+    pooled = bool(account_id) and await _pool_account_id_for_chatgpt_account(account_id) is not None
     await get_wham_usage_proof_cache().prove(
-        wham_usage_proof_key(token, account_id),
-        partial(_prove_wham_usage_bearer, token=token, account_id=account_id),
+        wham_usage_proof_key(token, account_id, pooled=pooled),
+        partial(_prove_wham_usage_bearer, token=token, account_id=account_id, pooled=pooled),
     )
     return None
 
 
-async def _prove_wham_usage_bearer(*, token: str, account_id: str) -> None:
-    """One upstream identity check, deliberately without retries.
+async def _prove_wham_usage_bearer(*, token: str, account_id: str, pooled: bool) -> None:
+    """One upstream identity check with no retry budget.
 
-    The proof only needs to learn whether the bearer is real, so a retryable
-    failure or a 429 must not multiply into three upstream requests per poll.
-    A pooled ``chatgpt-account-id`` is proved against that account's route and
-    passes the same workspace-status check as ``/api/codex/usage``.
+    ``max_retries=0`` spends one usage-client attempt; transport-level proxy
+    endpoint failover is unchanged. A pooled ``chatgpt-account-id`` is proved
+    against that account's route and passes the same workspace-status check as
+    ``/api/codex/usage``; a foreign one uses direct egress.
     """
     try:
-        if account_id and await _pool_account_id_for_chatgpt_account(account_id) is not None:
+        if pooled:
             await _fetch_codex_usage_identity(
                 access_token=token,
                 chatgpt_account_id=account_id,

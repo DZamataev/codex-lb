@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import update
 
 from app.core.clients.usage import UsageFetchError
 from app.core.crypto import TokenEncryptor
@@ -169,3 +170,79 @@ async def test_pooled_route_failure_is_bad_gateway(async_client, db_setup, monke
     )
 
     assert response.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_foreign_proof_does_not_answer_a_later_pooled_poll(async_client, db_setup, monkeypatch):
+    chatgpt_account_id = "chatgpt-wham-imported-later"
+    fetches: list[str] = []
+    resolved_account_ids: list[str] = []
+
+    async def stub_fetch_usage(**_: object) -> UsagePayload:
+        fetches.append("fetch")
+        return UsagePayload.model_validate({"plan_type": "free"})
+
+    async def counting_resolve_route(*args: object, **kwargs: object) -> None:
+        resolved_account_ids.append(str(kwargs["account_id"]))
+        return None
+
+    monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", stub_fetch_usage)
+    monkeypatch.setattr("app.core.auth.dependencies.resolve_upstream_route", counting_resolve_route)
+    headers = _headers("imported-pooled-token", chatgpt_account_id)
+
+    first = await async_client.get("/backend-api/wham/usage", headers=headers)
+    assert first.status_code == 200
+    assert fetches == ["fetch"]
+    assert resolved_account_ids == []
+
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(
+            _make_account(
+                "acc-wham-imported-later",
+                "imported-later@example.com",
+                chatgpt_account_id=chatgpt_account_id,
+            )
+        )
+
+    second = await async_client.get("/backend-api/wham/usage", headers=headers)
+    assert second.status_code == 200
+    # The cached foreign proof must not answer the now-pooled poll: the pooled
+    # proof runs, resolves the route and reaches upstream again.
+    assert fetches == ["fetch", "fetch"]
+    assert resolved_account_ids == ["acc-wham-imported-later"]
+
+
+@pytest.mark.asyncio
+async def test_pooled_proof_does_not_answer_a_later_foreign_poll(async_client, db_setup, monkeypatch):
+    chatgpt_account_id = await _seed_pool_with_bound_account(now=utcnow())
+    fetches: list[str] = []
+    resolved_account_ids: list[str] = []
+
+    async def stub_fetch_usage(**_: object) -> UsagePayload:
+        fetches.append("fetch")
+        return UsagePayload.model_validate({"plan_type": "free"})
+
+    async def counting_resolve_route(*args: object, **kwargs: object) -> None:
+        resolved_account_ids.append(str(kwargs["account_id"]))
+        return None
+
+    monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", stub_fetch_usage)
+    monkeypatch.setattr("app.core.auth.dependencies.resolve_upstream_route", counting_resolve_route)
+    headers = _headers("pooled-then-paused-token", chatgpt_account_id)
+
+    first = await async_client.get("/backend-api/wham/usage", headers=headers)
+    assert first.status_code == 200
+    assert fetches == ["fetch"]
+    assert resolved_account_ids != []
+
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Account).where(Account.chatgpt_account_id == chatgpt_account_id).values(status=AccountStatus.PAUSED)
+        )
+        await session.commit()
+
+    second = await async_client.get("/backend-api/wham/usage", headers=headers)
+    assert second.status_code == 200
+    # The account is no longer active, so the next poll is a foreign proof; the
+    # cached pooled proof must not answer it.
+    assert fetches == ["fetch", "fetch"]
