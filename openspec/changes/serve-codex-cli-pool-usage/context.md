@@ -168,7 +168,9 @@ new mode instead of reusing the old one.
 - Empty pool → 200 with `plan_type: "guest"` and no windows.
 - A bearer revoked while its proof is cached → 200 (pool numbers) until the
   60 s proof expires, then 401 on the next read. The window is bounded by the
-  TTL, not by the token state.
+  TTL, not by the token state. Within pooled mode, a cached success also hides a
+  change of the account's upstream route (proxy binding) or its workspace status
+  for up to the 60 s TTL, the same window already accepted for token revocation.
 - `hide_upstream_quota_from_api_keys` does not apply to ChatGPT-bearer
   callers (the setting is scoped to API keys); it does apply to `sk-clb-`
   callers.
