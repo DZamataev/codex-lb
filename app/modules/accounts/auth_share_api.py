@@ -16,8 +16,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from app.core.audit.service import AuditActor, AuditService, AuditTarget
 from app.core.audit.types import AuditAuthMethod
 from app.core.config.settings import get_settings
+from app.core.exceptions import DashboardServiceUnavailableError
 from app.dependencies import AccountsContext, get_accounts_context
 from app.modules.accounts.schemas import CodexAuthJson
+from app.modules.accounts.service import AuthShareUnavailableError
 
 router = APIRouter(prefix="/api/codex", tags=["accounts"])
 
@@ -50,7 +52,10 @@ async def codex_auth_share(
     # Accounts outside the list answer exactly like missing ones.
     if email.strip().lower() not in _shared_emails(get_settings().codex_auth_share_emails):
         raise HTTPException(status_code=404, detail="Account not found")
-    shared = await context.service.share_codex_auth(email)
+    try:
+        shared = await context.service.share_codex_auth(email)
+    except AuthShareUnavailableError as exc:
+        raise DashboardServiceUnavailableError(str(exc), code=exc.code) from exc
     if shared is None:
         raise HTTPException(status_code=404, detail="Account not found")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"

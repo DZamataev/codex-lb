@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import timedelta
 from typing import cast
 from uuid import uuid4
@@ -20,7 +21,12 @@ from app.core.auth import (
     token_expiry_epoch_ms,
 )
 from app.core.auth.api_key_cache import get_api_key_cache
-from app.core.auth.refresh import RefreshError
+from app.core.auth.refresh import (
+    REFRESH_CLAIM_CONTENTION_CODES,
+    REFRESH_PERSIST_CONFLICT_CODES,
+    RefreshError,
+)
+from app.core.balancer import PERMANENT_FAILURE_CODES
 from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidation_poller
 from app.core.clients.codex import CodexClient, CodexTransportError, create_codex_session, release_codex_response
 from app.core.clients.http import lease_http_session
@@ -106,6 +112,14 @@ class AccountNotProbableError(Exception):
 
 class AccountStateTransitionError(Exception):
     """Raised when an operator action is not valid for the account state."""
+
+
+class AuthShareUnavailableError(Exception):
+    """Raised when an allowlisted account exists but cannot serve a shareable token."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class AccountUsageResetCreditsUnavailableError(Exception):
@@ -502,20 +516,73 @@ class AccountsService:
         so a caller that re-fetches daily never holds one that lapses before then.
         """
         wanted = email.strip().lower()
-        candidates = [
+        matches = [
             account
             for account in await self._repo.list_accounts()
-            if account.email.strip().lower() == wanted
-            and account.delete_requested_at is None
-            and account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
+            if account.email.strip().lower() == wanted and account.delete_requested_at is None
+        ]
+        if not matches:
+            return None
+        candidates = [
+            account
+            for account in matches
+            if account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
         ]
         if not candidates:
-            return None
+            # The account exists but its credentials cannot be shared; the caller
+            # must re-authenticate it rather than create a duplicate.
+            raise AuthShareUnavailableError("Account requires re-authentication", code="account_reauth_required")
         account = max(candidates, key=lambda candidate: candidate.last_refresh)
         expires_ms = token_expiry_epoch_ms(self._encryptor.decrypt(account.access_token_encrypted)) or 0
         due_ms = naive_utc_to_epoch(utcnow() + _AUTH_SHARE_MIN_TTL) * 1000
         if expires_ms < due_ms and self._auth_manager is not None:
-            account = await self._auth_manager.ensure_fresh(account, force=True)
+            refresh_failed = False
+            try:
+                account = await self._auth_manager.ensure_fresh(account, force=True)
+            except (RefreshError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if isinstance(exc, RefreshError) and exc.is_permanent:
+                    # AuthManager has already marked the account; a retry cannot
+                    # succeed until the operator re-authenticates it.
+                    raise AuthShareUnavailableError(
+                        "Account requires re-authentication", code="account_reauth_required"
+                    ) from exc
+                refresh_failed = True
+                if isinstance(exc, RefreshError):
+                    # The upstream OAuth error code is free-form; log only codes
+                    # this codebase classifies, never arbitrary upstream text.
+                    known_codes = (
+                        frozenset(PERMANENT_FAILURE_CODES)
+                        | REFRESH_CLAIM_CONTENTION_CODES
+                        | REFRESH_PERSIST_CONFLICT_CODES
+                        | {"invalid_response", "transport_error", "account_paused"}
+                    )
+                    failure_code = (
+                        exc.code if exc.code in known_codes or re.fullmatch(r"http_\d{3}", exc.code) else "unrecognized"
+                    )
+                else:
+                    failure_code = type(exc).__name__
+                # Account id and sanitized code only: never log token material.
+                logger.warning("auth_share_refresh_failed account_id=%s code=%s", account.id, failure_code)
+            # The refresh may have outlived the selection (concurrent delete or
+            # terminal mark), so re-check the row that is about to be serialized.
+            account = await self._repo.get_by_id_fresh(account.id)
+            if account is None or account.email.strip().lower() != wanted:
+                return None
+            if account.delete_requested_at is not None or account.status in (
+                AccountStatus.REAUTH_REQUIRED,
+                AccountStatus.DEACTIVATED,
+            ):
+                raise AuthShareUnavailableError("Account requires re-authentication", code="account_reauth_required")
+            if refresh_failed:
+                # Hand out the stored token only while it stays valid long enough
+                # for the caller to re-fetch; otherwise the share is unsafe.
+                expires_ms = token_expiry_epoch_ms(self._encryptor.decrypt(account.access_token_encrypted)) or 0
+                now = utcnow()
+                now_ms = naive_utc_to_epoch(now) * 1000 + now.microsecond // 1000
+                if expires_ms <= now_ms + 300_000:
+                    raise AuthShareUnavailableError(
+                        "Account access token could not be refreshed", code="auth_share_refresh_failed"
+                    )
         return CodexAuthJson(
             auth_mode="chatgpt",
             openai_api_key=None,
