@@ -16,9 +16,27 @@
 #### Scenario: A repeated poll reuses the proof
 
 - **WHEN** the same ChatGPT bearer and `chatgpt-account-id` call
-  `GET /backend-api/wham/usage` twice within 60 seconds
+  `GET /backend-api/wham/usage` twice within 60 seconds, whether the
+  `chatgpt-account-id` belongs to a pool account or not
 - **AND** the first validation succeeds
 - **THEN** the second read is answered 200 without another upstream call
+
+#### Scenario: A pool account's own bearer is proved once per minute
+
+- **WHEN** a client calls `GET /backend-api/wham/usage` with the bearer and
+  `chatgpt-account-id` of an active pool account
+- **THEN** the system validates the bearer against that account's upstream
+  route with one usage-client attempt and no retry budget (`max_retries=0`)
+- **AND** a second call within 60 seconds makes no upstream request
+- **AND** transport-level proxy endpoint failover after dispatch is unchanged
+
+#### Scenario: A membership change does not reuse the wrong proof
+
+- **WHEN** a bearer is proved as a foreign bearer and its `chatgpt-account-id`
+  is then added to the pool
+- **THEN** the next poll within 60 seconds runs the pooled proof instead of
+  reusing the cached foreign proof
+- **AND** the reverse transition (pooled to foreign) also runs a fresh proof
 
 #### Scenario: A refused bearer is revalidated on the next attempt
 
@@ -28,10 +46,11 @@
 
 #### Scenario: Validation is not retried
 
-- **WHEN** the upstream answers a foreign-bearer validation with 429 or a
+- **WHEN** the upstream answers a bearer validation with 429 or a
   retryable failure status
-- **THEN** the system returns 429 (or 502 for a non-429 failure) after a
-  single upstream request
+- **THEN** the system returns 429 (or 502 for a non-429 failure) without a
+  retry budget (`max_retries=0`)
+- **AND** transport-level proxy endpoint failover after dispatch is unchanged
 
 #### Scenario: Missing or invalid bearer
 
@@ -57,16 +76,17 @@
 - **THEN** `GET /backend-api/wham/usage` returns 200 with `plan_type` from the
   pool fallback (`guest`) and no windows
 
-### Requirement: `/backend-api/wham/usage` validates callers without retries and maps failures
+### Requirement: `/backend-api/wham/usage` validates callers without a retry budget and maps failures
 
-The route MUST NOT use the router-level API-key guard; its dependency SHALL accept `sk-clb-...` balancer keys (keeping the `/api/codex/usage` view) or a ChatGPT OAuth bearer proved once against upstream (`60` s / `1024`-entry hashed cache, singleflight, no retries, failures uncached). Missing/401/403 MUST return `401`, `429` MUST return `429`, and other validation failures MUST return `502`.
+The route MUST NOT use the router-level API-key guard. Its dependency SHALL accept `sk-clb-...` balancer keys (keeping the `/api/codex/usage` view) or a ChatGPT OAuth bearer (pooled or foreign) proved once against upstream with a 60 s / 1024-entry hashed cache (mode, bearer and `chatgpt-account-id`), singleflight, no retry budget (`max_retries=0`) and uncached failures. Missing/401/403 MUST return `401`, `429` MUST return `429`, and other validation failures MUST return `502`.
 
 #### Scenario: Missing or invalid bearer returns expected error status
 
 - **WHEN** a client calls `GET /backend-api/wham/usage` without a bearer or with an upstream 401/403
 - **THEN** the system returns `401`
 - **WHEN** upstream validation returns `429` or `5xx`/timeout
-- **THEN** the system returns `429` or `502` respectively without retrying
+- **THEN** the system returns `429` or `502` respectively without a retry
+  budget
 
 ### Requirement: `/api/codex/usage` API-key payloads are Codex-readable
 
@@ -151,6 +171,7 @@ The system MUST validate Bearer API keys via sha256 lookup as a router `Security
 
 - **WHEN** `api_key_auth_enabled` is false
 - **AND** the request is classified as local
+- **AND** the client omits a Codex-LB API key
 - **THEN** the dependency returns `None` and the request proceeds without authentication
 
 #### Scenario: API key auth disabled rejects non-local requests

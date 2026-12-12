@@ -38,12 +38,28 @@ its own dependency:
 
 1. `Authorization: Bearer` is required.
 2. `sk-clb-...` is validated as a balancer API key and keeps the API-key view.
-3. `chatgpt-account-id` is optional. When it resolves to a pooled account the
-   existing account-scoped route resolution is reused; otherwise (or when the
-   header is absent) direct egress is used.
-4. The bearer is proved with an upstream `fetch_usage` call that does not
-   retry. 200 is enough to answer; 401/403 map to 401, 429 to 429, anything
-   else to 502. A success is cached for 60 s.
+3. `chatgpt-account-id` is optional. When it resolves to an active pooled
+   account the bearer is proved against that account's own upstream route and
+   passes the same workspace-status check as `/api/codex/usage`; otherwise (or
+   when the header is absent) direct egress is used. An account the active
+   lookup does not find (unknown, paused, deactivated) is proved as a foreign
+   bearer: auth-share deliberately shares paused accounts, so answering 401
+   there would break the nodes' limits card when the operator pauses one.
+4. Every ChatGPT bearer is proved through the same 60 s cache. The key is a
+   digest of the proof mode (pooled or foreign), the bearer and
+   `chatgpt-account-id`, so a proof made before a membership change cannot
+   answer a poll after it (or join its in-flight work). The proof calls
+   `fetch_usage` with no retry budget (`max_retries=0`); transport-level proxy
+   endpoint failover after dispatch is unchanged. 200 is enough to answer;
+   401/403 map to 401, 429 to 429, other upstream failures and pooled
+   route-resolution failures to 502.
+
+Since the auth-share feature (2026-12-09) the operator's nodes present the
+pool account's own token, so the pooled branch is the normal case, not an
+edge case: before this cache that branch ran `validate_codex_usage_identity`
+on every poll, up to three upstream usage calls per limits read. Now the first
+poll proves the token and the next poll within a minute is answered from the
+cache without any upstream request.
 
 Tradeoff: the endpoint is not a publicly readable quota oracle, but it is
 readable by any holder of a valid ChatGPT OAuth token, pooled or not. That is
@@ -51,13 +67,15 @@ intentional: the token proves "a real Codex client", and the numbers are
 always the pool's aggregate, never the caller's account. The cost is one
 upstream usage call the first time a credential is seen, then at most one per
 minute: successes live in a process-local 60 s / 1024-entry cache keyed by a
-hash of the bearer and `chatgpt-account-id`, concurrent identical proofs share
-one call, failures are never cached, and the proof itself issues one request
-without retries. A token revoked while its proof is still cached keeps
-answering from the pool until that proof expires. The alternative (requiring
-pool membership) makes the feature impossible for a personal login; the
-alternative of a new opt-in setting adds a required setup step for exactly the
-users this serves, which `PRINCIPLES.md` P1 forbids.
+hash of the proof mode, the bearer and `chatgpt-account-id`, concurrent
+identical proofs share one call, failures are never cached, and the proof
+itself spends one usage-client attempt with no retry budget (`max_retries=0`)
+while transport-level proxy endpoint failover is unchanged. A token revoked
+while its proof is still cached keeps answering from the pool until that proof
+expires. The alternative (requiring pool membership) makes the feature
+impossible for a personal login; the alternative of a new opt-in setting adds a
+required setup step for exactly the users this serves, which `PRINCIPLES.md` P1
+forbids.
 
 `/api/codex/usage` keeps its stricter pooled-account requirement. It is not
 relaxed by this change.
@@ -69,8 +87,8 @@ relaxed by this change.
   `_build_codex_usage_payload_for_api_key` fallback/`plan_type`.
 - `app/core/auth/dependencies.py` — `validate_wham_usage_identity`,
   `_prove_wham_usage_bearer`, `_pool_account_id_for_chatgpt_account`; the
-  existing `validate_codex_usage_identity` is reused unchanged for pooled
-  accounts.
+  pooled proof and `validate_codex_usage_identity` share
+  `_fetch_codex_usage_identity` (account + route + workspace check).
 - `app/core/auth/wham_usage_proof.py` — the 60 s success cache, its key digest
   and the per-key singleflight; never stores the raw bearer.
 - `app/core/clients/backend_relay.py` — relay transport policy: header
@@ -81,6 +99,8 @@ relaxed by this change.
 - `app/modules/proxy/helpers.py` — `_plan_type_for_accounts`,
   `_rate_limit_headers`, `_credits_headers`.
 - `tests/integration/test_codex_usage_api.py` — route and payload tests.
+- `tests/integration/test_wham_usage_pooled_bearer.py` — pooled-bearer proof
+  reuse and failure mapping at the route.
 - `tests/integration/test_backend_api_relay_routing.py` — ASGI route
   precedence between the relay and the pool-owned routes.
 - `tests/unit/test_backend_api_passthrough.py` — relay transport policy and the
@@ -124,15 +144,33 @@ Pool: one `plus` account, 5h sample at 25.78% (58/225 credits), 7d sample at
 `limit_window_seconds / 60` to `windowDurationMins` and `reset_at` to
 `resetsAt`.
 
+## Proof reuse for a pool account's own bearer
+
+The operator's nodes now present the pool account's own bearer, so both polls
+below take the pooled branch:
+
+1. `GET /backend-api/wham/usage` with the pool bearer → one
+   `fetch_usage(max_retries=0)` against the account's route; 200 with the pool
+   payload.
+2. The same call 20 s later → 200 from the proof cache, no upstream request.
+
+A failed proof (401/403, 429, 5xx) is not cached, so the next poll reaches
+upstream again. The key includes the proof mode, so if the account is added to
+or removed from the pool within the TTL the next poll runs the proof for the
+new mode instead of reusing the old one.
+
 ## Failure modes
 
 - Upstream unreachable → 502; the CLI keeps its last snapshot.
-- Upstream 429 → 429; the CLI backs off. The proof does not retry, so a 429
-  costs one upstream request, not three.
+- Upstream 429 → 429; the CLI backs off. The proof sets `max_retries=0`, so a
+  429 costs one usage-client attempt, not three; transport-level proxy endpoint
+  failover after dispatch is unchanged.
 - Empty pool → 200 with `plan_type: "guest"` and no windows.
 - A bearer revoked while its proof is cached → 200 (pool numbers) until the
   60 s proof expires, then 401 on the next read. The window is bounded by the
-  TTL, not by the token state.
+  TTL, not by the token state. Within pooled mode, a cached success also hides a
+  change of the account's upstream route (proxy binding) or its workspace status
+  for up to the 60 s TTL, the same window already accepted for token revocation.
 - `hide_upstream_quota_from_api_keys` does not apply to ChatGPT-bearer
   callers (the setting is scoped to API keys); it does apply to `sk-clb-`
   callers.

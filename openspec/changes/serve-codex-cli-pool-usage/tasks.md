@@ -45,6 +45,19 @@
       `Authorization` is refused
 - [x] 5.5 Proof-cache tests: a second identical proof does not call upstream; a
       failed proof is retried on the next attempt
+- [x] 5.6 Route the pooled-account bearer through the same 60 s proof cache
+      (`max_retries=0`, workspace-status check shared with
+      `validate_codex_usage_identity`); a second poll within the TTL makes no
+      upstream call
+- [x] 5.7 Tests: pooled proof reuse and failure mapping at the route
+      (`tests/integration/test_wham_usage_pooled_bearer.py`), pooled proof unit
+      cases (`tests/unit/test_wham_usage_proof.py`)
+- [x] 5.8 Decide pooled vs foreign before `prove()` and include the proof mode
+      in the cache key, so a membership change within the TTL runs the proof
+      for the new mode instead of reusing (or joining) the old one
+- [x] 5.9 State the retry contract precisely: `max_retries=0` on the usage
+      client, transport-level proxy endpoint failover unchanged; an account the
+      active lookup misses is proved as a foreign bearer
 
 ## Notes
 

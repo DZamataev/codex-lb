@@ -1,12 +1,14 @@
-"""Short-lived proof that a foreign ChatGPT bearer is real.
+"""Short-lived proof that a ChatGPT bearer is real.
 
-``GET /backend-api/wham/usage`` answers any ChatGPT bearer that is not a pool
-account after one upstream usage call. That call is cheap but not free, and the
-CLI re-reads its limits periodically, so a success is remembered for a minute.
-The key is a digest of the bearer and the presented ``chatgpt-account-id`` --
-the raw token is never stored. Concurrent identical proofs share one in-flight
-upstream call; a failed proof is never cached, so a bogus token still costs an
-upstream round trip on every attempt.
+``GET /backend-api/wham/usage`` answers any ChatGPT bearer after one upstream
+usage call, whether it belongs to a pool account or not. That call is cheap but
+not free, and the CLI re-reads its limits periodically, so a success is
+remembered for a minute. The key is a digest of the proof mode (pooled or
+foreign), the bearer and the presented ``chatgpt-account-id`` -- the raw token
+is never stored. The mode is part of the key so a foreign proof cannot answer a
+later pooled poll after membership changes. Concurrent identical proofs share
+one in-flight upstream call; a failed proof is never cached, so a bogus token
+still costs an upstream round trip on every attempt.
 
 TTL 60 s / 1024 entries: one minute bounds how long a revoked bearer keeps
 answering from the pool, and 1024 keeps the map bounded under a token flood.
@@ -27,11 +29,16 @@ PROOF_MAX_ENTRIES = 1024
 
 # Domain separation, so the digest cannot be confused with another token hash.
 _PROOF_KEY_DOMAIN = b"codex-lb/wham-usage-proof/v1\x00"
+# The proof mode is part of the key: a foreign proof must not satisfy a later
+# pooled poll (or join its in-flight work) once the account joins the pool.
+_PROOF_MODE_FOREIGN = b"foreign\x00"
+_PROOF_MODE_POOLED = b"pooled\x00"
 
 
-def wham_usage_proof_key(token: str, account_id: str) -> str:
-    """Digest the bearer and the presented account id; the raw token stays out of the cache."""
+def wham_usage_proof_key(token: str, account_id: str, *, pooled: bool) -> str:
+    """Digest the mode, bearer and presented account id; the raw token stays out of the cache."""
     digest = hashlib.sha256(_PROOF_KEY_DOMAIN)
+    digest.update(_PROOF_MODE_POOLED if pooled else _PROOF_MODE_FOREIGN)
     digest.update(token.encode("utf-8"))
     digest.update(b"\x00")
     digest.update(account_id.encode("utf-8"))

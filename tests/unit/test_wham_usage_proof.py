@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, contextmanager
+from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
@@ -14,7 +16,9 @@ from app.core.exceptions import (
     ProxyUpstreamBadGatewayError,
     ProxyUpstreamError,
 )
+from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.models import UsagePayload
+from app.db.models import AccountStatus
 
 
 def _request(token: str, account_id: str | None = "personal-account") -> Request:
@@ -32,13 +36,15 @@ def _request(token: str, account_id: str | None = "personal-account") -> Request
     )
 
 
-def test_proof_key_hashes_the_bearer_and_the_presented_account() -> None:
-    key = wham_usage_proof_key("personal-token", "personal-account")
+def test_proof_key_hashes_the_bearer_the_presented_account_and_the_mode() -> None:
+    key = wham_usage_proof_key("personal-token", "personal-account", pooled=False)
 
     assert "personal-token" not in key
-    assert key == wham_usage_proof_key("personal-token", "personal-account")
-    assert key != wham_usage_proof_key("personal-token", "other-account")
-    assert key != wham_usage_proof_key("other-token", "personal-account")
+    assert key == wham_usage_proof_key("personal-token", "personal-account", pooled=False)
+    assert key != wham_usage_proof_key("personal-token", "other-account", pooled=False)
+    assert key != wham_usage_proof_key("other-token", "personal-account", pooled=False)
+    # Pooled and foreign proofs never share an entry, even for the same tuple.
+    assert key != wham_usage_proof_key("personal-token", "personal-account", pooled=True)
 
 
 @pytest.mark.asyncio
@@ -244,3 +250,133 @@ async def test_a_failed_proof_keeps_the_public_error_mapping(
     assert getattr(raised.value, "status_code", None) == expected_http_status
     if expected is ProxyUpstreamBadGatewayError:
         assert isinstance(raised.value, ProxyUpstreamError)
+
+
+class _PooledAccount:
+    id = "acc-pool"
+    email = "pool@example.com"
+
+
+@contextmanager
+def _pooled_dependency_stubs(monkeypatch: pytest.MonkeyPatch, *, account: object = _PooledAccount()):
+    """Wire the pooled branch to one account without a database or network."""
+
+    @asynccontextmanager
+    async def session_context():
+        yield object()
+
+    class Repo:
+        def __init__(self, session: object) -> None:
+            del session
+
+        async def get_active_by_chatgpt_account_id(self, chatgpt_account_id: str) -> object | None:
+            return account
+
+    async def resolve_route(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        return None
+
+    async def pool_account_id(account_id: str) -> str | None:
+        del account_id
+        return "acc-pool"
+
+    monkeypatch.setattr(dependencies, "get_background_session", session_context)
+    monkeypatch.setattr(dependencies, "AccountsRepository", Repo)
+    monkeypatch.setattr(dependencies, "resolve_upstream_route", resolve_route)
+    monkeypatch.setattr(dependencies, "_pool_account_id_for_chatgpt_account", pool_account_id)
+    yield
+
+
+@pytest.mark.asyncio
+async def test_a_pooled_bearer_is_proved_once_without_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = WhamUsageProofCache()
+    calls: list[tuple[str, str | None, int | None]] = []
+
+    async def stub_fetch_usage(
+        *,
+        access_token: str,
+        account_id: str | None,
+        max_retries: int | None = None,
+        **_: object,
+    ) -> UsagePayload:
+        calls.append((access_token, account_id, max_retries))
+        return UsagePayload.model_validate({"plan_type": "plus"})
+
+    monkeypatch.setattr(dependencies, "get_wham_usage_proof_cache", lambda: cache)
+    monkeypatch.setattr(dependencies, "fetch_usage", stub_fetch_usage)
+    with _pooled_dependency_stubs(monkeypatch):
+        for _ in range(2):
+            assert await dependencies.validate_wham_usage_identity(_request("pooled-token", "pool-account")) is None
+
+    # One bounded identity check, shared by both reads of the pool account's bearer.
+    assert calls == [("pooled-token", "pool-account", 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_pooled_bearer_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = WhamUsageProofCache()
+    calls: list[str] = []
+
+    async def rejecting_fetch_usage(**_: object) -> UsagePayload:
+        calls.append("call")
+        raise UsageFetchError(401, "bad token")
+
+    monkeypatch.setattr(dependencies, "get_wham_usage_proof_cache", lambda: cache)
+    monkeypatch.setattr(dependencies, "fetch_usage", rejecting_fetch_usage)
+    with _pooled_dependency_stubs(monkeypatch):
+        for _ in range(2):
+            with pytest.raises(ProxyAuthError):
+                await dependencies.validate_wham_usage_identity(_request("pooled-bogus", "pool-account"))
+
+    assert calls == ["call", "call"]
+
+
+@pytest.mark.asyncio
+async def test_a_pooled_route_failure_is_a_bad_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = WhamUsageProofCache()
+
+    async def failing_resolve_route(*args: object, **kwargs: object) -> None:
+        raise UpstreamProxyRouteError("default_pool_unconfigured", account_id="acc-pool")
+
+    async def should_not_fetch(**_: object) -> UsagePayload:
+        raise AssertionError("a route failure must not reach upstream")
+
+    monkeypatch.setattr(dependencies, "get_wham_usage_proof_cache", lambda: cache)
+    monkeypatch.setattr(dependencies, "fetch_usage", should_not_fetch)
+    with _pooled_dependency_stubs(monkeypatch):
+        monkeypatch.setattr(dependencies, "resolve_upstream_route", failing_resolve_route)
+        with pytest.raises(ProxyUpstreamBadGatewayError) as raised:
+            await dependencies.validate_wham_usage_identity(_request("pooled-token", "pool-account"))
+
+    assert raised.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_a_pooled_proof_rejects_an_inactive_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = WhamUsageProofCache()
+    workspace_account = SimpleNamespace(
+        id=dependencies.generate_unique_account_id("pool-account", "pool@example.com", "ws_1", "Team"),
+        chatgpt_account_id="pool-account",
+        status=AccountStatus.PAUSED,
+    )
+
+    async def stub_fetch_usage(**_: object) -> UsagePayload:
+        return UsagePayload(workspace_id="ws_1", workspace_label="Team")
+
+    monkeypatch.setattr(dependencies, "get_wham_usage_proof_cache", lambda: cache)
+    monkeypatch.setattr(dependencies, "fetch_usage", stub_fetch_usage)
+    with _pooled_dependency_stubs(monkeypatch):
+
+        class WorkspaceRepo:
+            def __init__(self, session: object) -> None:
+                del session
+
+            async def get_active_by_chatgpt_account_id(self, chatgpt_account_id: str) -> object:
+                return _PooledAccount()
+
+            async def get_by_id(self, account_id: str) -> object | None:
+                return workspace_account if account_id == workspace_account.id else None
+
+        monkeypatch.setattr(dependencies, "AccountsRepository", WorkspaceRepo)
+        with pytest.raises(ProxyAuthError):
+            await dependencies.validate_wham_usage_identity(_request("pooled-token", "pool-account"))
