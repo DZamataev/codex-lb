@@ -1,12 +1,12 @@
-"""Short-lived proof that a foreign ChatGPT bearer is real.
+"""Short-lived proof that a ChatGPT bearer is real.
 
-``GET /backend-api/wham/usage`` answers any ChatGPT bearer that is not a pool
-account after one upstream usage call. That call is cheap but not free, and the
-CLI re-reads its limits periodically, so a success is remembered for a minute.
-The key is a digest of the bearer and the presented ``chatgpt-account-id`` --
-the raw token is never stored. Concurrent identical proofs share one in-flight
-upstream call; a failed proof is never cached, so a bogus token still costs an
-upstream round trip on every attempt.
+``GET /backend-api/wham/usage`` answers any ChatGPT bearer after one upstream
+usage call, whether it belongs to a pool account or not. That call is cheap but
+not free, and the CLI re-reads its limits periodically, so a success is
+remembered for a minute. The key is a digest of the bearer and the presented
+``chatgpt-account-id`` -- the raw token is never stored. Concurrent identical
+proofs share one in-flight upstream call; a failed proof is never cached, so a
+bogus token still costs an upstream round trip on every attempt.
 
 TTL 60 s / 1024 entries: one minute bounds how long a revoked bearer keeps
 answering from the pool, and 1024 keeps the map bounded under a token flood.

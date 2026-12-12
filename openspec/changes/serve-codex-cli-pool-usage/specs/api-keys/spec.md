@@ -16,9 +16,18 @@
 #### Scenario: A repeated poll reuses the proof
 
 - **WHEN** the same ChatGPT bearer and `chatgpt-account-id` call
-  `GET /backend-api/wham/usage` twice within 60 seconds
+  `GET /backend-api/wham/usage` twice within 60 seconds, whether the
+  `chatgpt-account-id` belongs to a pool account or not
 - **AND** the first validation succeeds
 - **THEN** the second read is answered 200 without another upstream call
+
+#### Scenario: A pool account's own bearer is proved once per minute
+
+- **WHEN** a client calls `GET /backend-api/wham/usage` with the bearer and
+  `chatgpt-account-id` of an active pool account
+- **THEN** the system validates the bearer against that account's upstream
+  route with a single usage request and no retries
+- **AND** a second call within 60 seconds makes no upstream request
 
 #### Scenario: A refused bearer is revalidated on the next attempt
 
@@ -28,7 +37,7 @@
 
 #### Scenario: Validation is not retried
 
-- **WHEN** the upstream answers a foreign-bearer validation with 429 or a
+- **WHEN** the upstream answers a bearer validation with 429 or a
   retryable failure status
 - **THEN** the system returns 429 (or 502 for a non-429 failure) after a
   single upstream request
@@ -59,7 +68,7 @@
 
 ### Requirement: `/backend-api/wham/usage` validates callers without retries and maps failures
 
-The route MUST NOT use the router-level API-key guard; its dependency SHALL accept `sk-clb-...` balancer keys (keeping the `/api/codex/usage` view) or a ChatGPT OAuth bearer proved once against upstream (`60` s / `1024`-entry hashed cache, singleflight, no retries, failures uncached). Missing/401/403 MUST return `401`, `429` MUST return `429`, and other validation failures MUST return `502`.
+The route MUST NOT use the router-level API-key guard; its dependency SHALL accept `sk-clb-...` balancer keys (keeping the `/api/codex/usage` view) or a ChatGPT OAuth bearer (pooled or foreign) proved once against upstream (`60` s / `1024`-entry hashed cache, singleflight, no retries, failures uncached). Missing/401/403 MUST return `401`, `429` MUST return `429`, and other validation failures MUST return `502`.
 
 #### Scenario: Missing or invalid bearer returns expected error status
 
@@ -151,6 +160,7 @@ The system MUST validate Bearer API keys via sha256 lookup as a router `Security
 
 - **WHEN** `api_key_auth_enabled` is false
 - **AND** the request is classified as local
+- **AND** the client omits a Codex-LB API key
 - **THEN** the dependency returns `None` and the request proceeds without authentication
 
 #### Scenario: API key auth disabled rejects non-local requests

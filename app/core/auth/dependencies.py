@@ -9,6 +9,7 @@ from typing import cast
 
 from fastapi import Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
 
 from app.core.auth import generate_unique_account_id
@@ -41,15 +42,18 @@ from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
 from app.core.exceptions import (
+    AppError,
     DashboardAuthError,
     DashboardPermissionError,
     ProxyAuthError,
+    ProxyRateLimitError,
     ProxyUpstreamBadGatewayError,
     ProxyUpstreamError,
 )
 from app.core.request_locality import is_local_request
 from app.core.socket_peer import raw_socket_peer_host
-from app.core.upstream_proxy import UpstreamProxyRouteError, resolve_upstream_route
+from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError, resolve_upstream_route
+from app.core.usage.models import UsagePayload
 from app.core.utils.time import utcnow
 from app.db.models import AccountStatus, DashboardSettings, DashboardUser, DashboardUserStatus
 from app.db.session import get_background_session
@@ -620,6 +624,13 @@ def _is_proxy_unauthenticated_socket_peer_allowed(request: HTTPConnection) -> bo
 # --- Codex usage caller identity auth ---
 
 
+@dataclass(frozen=True, slots=True)
+class _CodexUsageIdentity:
+    account_id: str
+    route: ResolvedUpstreamRoute | None
+    usage_payload: UsagePayload
+
+
 async def validate_codex_usage_identity(request: Request) -> ApiKeyData | None:
     token = _extract_bearer_token(request.headers.get("Authorization"))
     if not token:
@@ -632,69 +643,89 @@ async def validate_codex_usage_identity(request: Request) -> ApiKeyData | None:
             return await _validate_api_key_token(token)
         raise ProxyAuthError("Missing chatgpt-account-id header")
 
+    try:
+        identity = await _fetch_codex_usage_identity(access_token=token, chatgpt_account_id=account_id)
+    except UsageFetchError as exc:
+        raise _usage_fetch_error(exc) from exc
+
+    request.state.codex_usage_identity_access_token = token
+    request.state.codex_usage_identity_chatgpt_account_id = account_id
+    request.state.codex_usage_identity_account_id = identity.account_id
+    request.state.codex_usage_identity_route = identity.route
+    request.state.codex_usage_identity_payload = identity.usage_payload
+    return None
+
+
+async def _fetch_codex_usage_identity(
+    *,
+    access_token: str,
+    chatgpt_account_id: str,
+    max_retries: int | None = None,
+    route_error: type[ProxyUpstreamError] = ProxyUpstreamError,
+) -> _CodexUsageIdentity:
+    """Resolve the pool account behind ``chatgpt_account_id`` and fetch fresh usage.
+
+    Shared by ``/api/codex/usage`` and the pooled branch of the wham proof; the
+    retry budget and the route-failure exception are the only differences (the
+    proof spends one upstream call and reports route failures as 502).
+    """
     async with get_background_session() as session:
         accounts_repo = AccountsRepository(session)
-        account = await accounts_repo.get_active_by_chatgpt_account_id(account_id)
+        account = await accounts_repo.get_active_by_chatgpt_account_id(chatgpt_account_id)
         if account is None:
             raise ProxyAuthError("Unknown or inactive chatgpt-account-id")
-        local_account_id = account.id
-        local_account_email = account.email
-        try:
-            route = await resolve_upstream_route(
-                session,
-                account_id=local_account_id,
-                operation="usage_identity",
-                scope="account",
-                encryptor=TokenEncryptor(),
-            )
-        except UpstreamProxyRouteError as exc:
-            raise ProxyUpstreamError("Unable to resolve upstream proxy route for ChatGPT credentials") from exc
+        account_id = account.id
+        account_email = account.email
+        route = await _resolve_codex_usage_route(session, account_id, route_error)
 
-    try:
-        usage_payload = await fetch_usage(
-            access_token=token,
-            account_id=account_id,
-            route=route,
-            allow_direct_egress=route is None,
-        )
-    except UsageFetchError as exc:
-        if exc.status_code == 429:
-            from app.core.exceptions import ProxyRateLimitError
-
-            raise ProxyRateLimitError(exc.message) from exc
-        if exc.status_code in (401, 403):
-            raise ProxyAuthError("Invalid ChatGPT token or chatgpt-account-id") from exc
-        raise ProxyUpstreamBadGatewayError("Unable to validate ChatGPT credentials at this time") from exc
+    usage_payload = await fetch_usage(
+        access_token=access_token,
+        account_id=chatgpt_account_id,
+        route=route,
+        allow_direct_egress=route is None,
+        max_retries=max_retries,
+    )
     if usage_payload is not None and (usage_payload.workspace_id or usage_payload.workspace_label):
         expected_account_id = generate_unique_account_id(
-            account_id,
-            local_account_email,
+            chatgpt_account_id,
+            account_email,
             usage_payload.workspace_id,
             usage_payload.workspace_label,
         )
         async with get_background_session() as session:
             accounts_repo = AccountsRepository(session)
             workspace_account = await accounts_repo.get_by_id(expected_account_id)
-            if workspace_account is not None and workspace_account.chatgpt_account_id == account_id:
+            if workspace_account is not None and workspace_account.chatgpt_account_id == chatgpt_account_id:
                 if workspace_account.status in _CODEX_USAGE_IDENTITY_INACTIVE_WORKSPACE_STATUSES:
                     raise ProxyAuthError("Unknown or inactive chatgpt-account-id")
-                local_account_id = workspace_account.id
-                try:
-                    route = await resolve_upstream_route(
-                        session,
-                        account_id=local_account_id,
-                        operation="usage_identity",
-                        scope="account",
-                        encryptor=TokenEncryptor(),
-                    )
-                except UpstreamProxyRouteError as exc:
-                    raise ProxyUpstreamError("Unable to resolve upstream proxy route for ChatGPT credentials") from exc
-    request.state.codex_usage_identity_access_token = token
-    request.state.codex_usage_identity_chatgpt_account_id = account_id
-    request.state.codex_usage_identity_account_id = local_account_id
-    request.state.codex_usage_identity_route = route
-    request.state.codex_usage_identity_payload = usage_payload
-    return None
+                account_id = workspace_account.id
+                route = await _resolve_codex_usage_route(session, account_id, route_error)
+    return _CodexUsageIdentity(account_id=account_id, route=route, usage_payload=usage_payload)
+
+
+async def _resolve_codex_usage_route(
+    session: AsyncSession,
+    account_id: str,
+    route_error: type[ProxyUpstreamError],
+) -> ResolvedUpstreamRoute | None:
+    try:
+        return await resolve_upstream_route(
+            session,
+            account_id=account_id,
+            operation="usage_identity",
+            scope="account",
+            encryptor=TokenEncryptor(),
+        )
+    except UpstreamProxyRouteError as exc:
+        raise route_error("Unable to resolve upstream proxy route for ChatGPT credentials") from exc
+
+
+def _usage_fetch_error(exc: UsageFetchError) -> AppError:
+    if exc.status_code == 429:
+        return ProxyRateLimitError(exc.message)
+    if exc.status_code in (401, 403):
+        return ProxyAuthError("Invalid ChatGPT token or chatgpt-account-id")
+    return ProxyUpstreamBadGatewayError("Unable to validate ChatGPT credentials at this time")
 
 
 async def validate_codex_provider_usage_identity(request: Request) -> ApiKeyData | None:
@@ -709,11 +740,10 @@ async def validate_wham_usage_identity(request: Request) -> ApiKeyData | None:
     """Authenticate the pool-usage read the Codex CLI performs.
 
     ``codex app-server`` asks ``{chatgpt_base_url}/wham/usage`` with the ChatGPT
-    bearer from its own ``auth.json``, which is usually a personal account that
-    is not in the pool -- requiring pool membership would answer 401 and keep
-    the client on its personal numbers. A pooled ``chatgpt-account-id`` keeps
-    the existing account-scoped route; anything else is proved by one cached
-    upstream usage call and answered from the pool.
+    bearer from its own ``auth.json``. A pooled ``chatgpt-account-id`` proves
+    the bearer against that account's upstream route; anything else is proved by
+    one direct upstream call. Both proofs are cached for 60 s, so the CLI's
+    periodic limits poll does not spend an upstream request every time.
     """
 
     token = _extract_bearer_token(request.headers.get("Authorization"))
@@ -725,22 +755,10 @@ async def validate_wham_usage_identity(request: Request) -> ApiKeyData | None:
 
     raw_account_id = request.headers.get("chatgpt-account-id")
     account_id = raw_account_id.strip() if raw_account_id else ""
-    if account_id and await _pool_account_id_for_chatgpt_account(account_id) is not None:
-        return await validate_codex_usage_identity(request)
-
-    try:
-        await get_wham_usage_proof_cache().prove(
-            wham_usage_proof_key(token, account_id),
-            partial(_prove_wham_usage_bearer, token=token, account_id=account_id),
-        )
-    except UsageFetchError as exc:
-        if exc.status_code == 429:
-            from app.core.exceptions import ProxyRateLimitError
-
-            raise ProxyRateLimitError(exc.message) from exc
-        if exc.status_code in (401, 403):
-            raise ProxyAuthError("Invalid ChatGPT token or chatgpt-account-id") from exc
-        raise ProxyUpstreamBadGatewayError("Unable to validate ChatGPT credentials at this time") from exc
+    await get_wham_usage_proof_cache().prove(
+        wham_usage_proof_key(token, account_id),
+        partial(_prove_wham_usage_bearer, token=token, account_id=account_id),
+    )
     return None
 
 
@@ -749,14 +767,27 @@ async def _prove_wham_usage_bearer(*, token: str, account_id: str) -> None:
 
     The proof only needs to learn whether the bearer is real, so a retryable
     failure or a 429 must not multiply into three upstream requests per poll.
+    A pooled ``chatgpt-account-id`` is proved against that account's route and
+    passes the same workspace-status check as ``/api/codex/usage``.
     """
-    await fetch_usage(
-        access_token=token,
-        account_id=account_id or None,
-        route=None,
-        allow_direct_egress=True,
-        max_retries=0,
-    )
+    try:
+        if account_id and await _pool_account_id_for_chatgpt_account(account_id) is not None:
+            await _fetch_codex_usage_identity(
+                access_token=token,
+                chatgpt_account_id=account_id,
+                max_retries=0,
+                route_error=ProxyUpstreamBadGatewayError,
+            )
+            return
+        await fetch_usage(
+            access_token=token,
+            account_id=account_id or None,
+            route=None,
+            allow_direct_egress=True,
+            max_retries=0,
+        )
+    except UsageFetchError as exc:
+        raise _usage_fetch_error(exc) from exc
 
 
 async def _pool_account_id_for_chatgpt_account(account_id: str) -> str | None:
