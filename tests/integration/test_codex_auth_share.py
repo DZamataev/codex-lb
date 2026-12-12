@@ -388,9 +388,10 @@ async def test_auth_share_fallback_threshold_is_millisecond_exact(
     async_client, share_settings, monkeypatch, remaining_ms, expected_status
 ) -> None:
     share_settings()
-    fixed_now = datetime(2026, 12, 12, 9, 0, 0)
+    fixed_now = datetime(2026, 12, 12, 9, 0, 0, 750_000)
     monkeypatch.setattr("app.modules.accounts.service.utcnow", lambda: fixed_now)
-    access_exp = naive_utc_to_epoch(fixed_now) + remaining_ms / 1000
+    fixed_epoch = naive_utc_to_epoch(fixed_now) + fixed_now.microsecond / 1_000_000
+    access_exp = fixed_epoch + remaining_ms / 1000
     await _import(
         async_client,
         f"acc_share_boundary_{remaining_ms}",
