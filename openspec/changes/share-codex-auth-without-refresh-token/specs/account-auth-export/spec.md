@@ -12,7 +12,8 @@ The system SHALL expose `GET /api/codex/auth-share?email=<address>` only while `
 #### Scenario: Key setting unset
 
 - **WHEN** `CODEX_LB_CODEX_AUTH_SHARE_KEY` is unset
-- **THEN** `GET /api/codex/auth-share` returns `404`
+- **AND** the caller sends `GET /api/codex/auth-share?email=shared@example.com` with a valid e-mail query
+- **THEN** the route returns `404`
 - **AND** no account credentials are read or returned
 
 #### Scenario: Missing or wrong bearer
@@ -80,34 +81,80 @@ A `RefreshError` with `is_permanent` true MUST produce `503` with `error.code ==
 
 ### Requirement: Transient refresh failure fallback
 
-A transient refresh failure (`RefreshError` with `is_permanent` false, `aiohttp.ClientError`, or `asyncio.TimeoutError`) MUST serve the stored auth.json with `200` when the stored access token expires more than 300 seconds from now, and MUST otherwise answer `503` with `error.code == "auth_share_refresh_failed"`.
+A transient refresh failure (`RefreshError` with `is_permanent` false, `aiohttp.ClientError`, or `asyncio.TimeoutError`) MUST serve the stored auth.json with `200` when the stored access token expires more than 300 000 ms from now, and MUST otherwise answer `503` with `error.code == "auth_share_refresh_failed"`. The comparison MUST use millisecond precision.
 
 #### Scenario: Transient failure with a usable stored token
 
 - **WHEN** the forced refresh raises a transient error
-- **AND** the stored access token expires more than 300 seconds from now
+- **AND** the stored access token expires more than 300 000 ms from now
 - **THEN** the route returns `200` with the stored access token and an empty refresh token
 
 #### Scenario: Transient failure with an expiring stored token
 
 - **WHEN** the forced refresh raises a transient error
-- **AND** the stored access token expires 300 seconds from now or sooner
+- **AND** the stored access token expires 300 000 ms from now or sooner
 - **THEN** the route returns `503` with `error.code == "auth_share_refresh_failed"`
+
+#### Scenario: Threshold boundary is millisecond exact
+
+- **WHEN** the stored access token expires exactly 300 000 ms from now
+- **THEN** the route returns `503`
+- **WHEN** the stored access token expires 300 001 ms from now
+- **THEN** the route returns `200`
 
 #### Scenario: Client and timeout errors follow the transient rule
 
 - **WHEN** the forced refresh raises `aiohttp.ClientError` or `asyncio.TimeoutError`
 - **THEN** the usable-token / expiring-token rule above applies
 
-### Requirement: Transient refresh failures are logged without token material
+### Requirement: Eligibility is re-checked before serializing
 
-The system MUST log one warning `auth_share_refresh_failed account_id=<id> code=<code>` per transient failure, where `<code>` is `RefreshError.code` or the exception class name, and the entry MUST NOT contain access, refresh or id token material.
+After any forced refresh attempt, and before serializing, the system MUST re-read the selected account. If the row no longer exists or no longer matches the requested e-mail, the route MUST answer `404`. If it is marked for deletion or its status is `reauth_required` or `deactivated`, the route MUST answer `503` with `error.code == "account_reauth_required"`. Neither case may return credentials or record an `account_auth_shared` event.
+
+#### Scenario: Account disappears during refresh
+
+- **WHEN** the account row is deleted while the forced refresh runs
+- **THEN** the route returns `404`
+- **AND** the response contains no credentials
+- **AND** no `account_auth_shared` audit event is recorded
+
+#### Scenario: Account turns terminal after a successful refresh
+
+- **WHEN** the forced refresh returns and the re-read row is `reauth_required`
+- **THEN** the route returns `503` with `error.code == "account_reauth_required"`
+- **AND** the response contains no credentials
+- **AND** no `account_auth_shared` audit event is recorded
+
+#### Scenario: Account deactivates during the transient fallback
+
+- **WHEN** the forced refresh raises a transient error and the re-read row is `deactivated`
+- **THEN** the route returns `503` with `error.code == "account_reauth_required"`
+- **AND** the response contains no credentials
+
+### Requirement: Transient refresh failures are logged once
+
+The system MUST log one warning `auth_share_refresh_failed account_id=<id> code=<code>` per transient failure. The entry MUST NOT contain access, refresh or id token material.
 
 #### Scenario: Failure log names only the account and code
 
 - **WHEN** a transient refresh failure is served from the stored token
 - **THEN** one warning records the local account id and the failure code
 - **AND** the warning contains no token text
+
+### Requirement: Refresh failure log codes are enumerated
+
+For a `RefreshError`, `<code>` MUST be one of the codes the codebase classifies (`PERMANENT_FAILURE_CODES`, claim-contention codes, persist-conflict codes), `invalid_response`, `transport_error`, `account_paused`, or `http_<3 digits>`; any other value MUST be logged as `unrecognized`. Non-`RefreshError` failures log the exception class name.
+
+#### Scenario: Upstream error text is not logged
+
+- **WHEN** the forced refresh raises a `RefreshError` whose code is an arbitrary upstream string
+- **THEN** the warning logs `code=unrecognized`
+- **AND** the upstream string appears in no log record
+
+#### Scenario: Classified codes are preserved
+
+- **WHEN** the forced refresh raises a `RefreshError` with a code such as `transport_error` or `http_401`
+- **THEN** the warning logs that code unchanged
 
 ### Requirement: Shared auth.json response contract
 
@@ -121,7 +168,7 @@ A successful response SHALL be the Codex auth.json shape with `auth_mode` `"chat
 
 ### Requirement: Shared auth.json response headers and audit
 
-A successful share MUST send `Cache-Control: no-store, no-cache, must-revalidate, private` and `Pragma: no-cache`. On success only, the system MUST record the audit event `account_auth_shared` naming the account and e-mail, without token material.
+A successful share MUST send `Cache-Control: no-store, no-cache, must-revalidate, private` and `Pragma: no-cache`. On success only, the system MUST record the audit event `account_auth_shared` identifying the account and the normalized e-mail, without token material.
 
 #### Scenario: Success headers and audit
 

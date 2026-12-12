@@ -27,3 +27,11 @@
 - [x] 3.4 `uv run ruff check . && uv run ruff format --check .` pass; `make lint` stops on the pre-existing `backend_relay.py` settings-tier violation (untouched by this change)
 - [x] 3.5 `openspec validate --type change --strict` and `openspec validate --specs`
 - [x] 3.6 `uv run pytest -q tests/unit -k "auth or account" -x`
+
+## 4. Review follow-ups (round 1)
+
+- [x] 4.1 Re-read the selected row after every forced refresh; vanished/re-addressed row → `404`, delete-requested/terminal row → `503 account_reauth_required`, no credentials and no audit
+- [x] 4.2 Sanitize the logged `RefreshError.code` to the enumerated refresh codes plus `invalid_response`/`http_<3 digits>`; anything else logs `unrecognized`
+- [x] 4.3 Scope the disabled-route OpenSpec scenario to a request with a valid `email` query
+- [x] 4.4 Compare the 300 s fallback threshold in milliseconds and cover the 300 000/300 001 ms boundary with a frozen clock
+- [x] 4.5 Route-level regressions for delete-during-refresh, terminal-after-success and deactivate-during-fallback; sentinel upstream code is not logged

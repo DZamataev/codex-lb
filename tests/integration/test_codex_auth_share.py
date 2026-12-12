@@ -6,15 +6,17 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import cast
 
 import aiohttp
 import pytest
-from sqlalchemy import update
+from sqlalchemy import delete, update
 
 from app.core.audit.service import AuditService
 from app.core.auth.refresh import RefreshError
 from app.core.config.settings import get_settings
+from app.core.utils.time import naive_utc_to_epoch
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.accounts.auth_manager import AuthManager
@@ -30,7 +32,7 @@ def _encode_jwt(payload: Mapping[str, object]) -> str:
     return f"header.{body}.sig"
 
 
-def _auth_json(account_id: str, email: str, *, access_exp: int = 4_000_000_000) -> dict[str, object]:
+def _auth_json(account_id: str, email: str, *, access_exp: int | float = 4_000_000_000) -> dict[str, object]:
     return {
         "tokens": {
             "idToken": _encode_jwt(
@@ -49,7 +51,7 @@ def _auth_json(account_id: str, email: str, *, access_exp: int = 4_000_000_000) 
     }
 
 
-async def _import(async_client, account_id: str, email: str, *, access_exp: int = 4_000_000_000) -> str:
+async def _import(async_client, account_id: str, email: str, *, access_exp: int | float = 4_000_000_000) -> str:
     payload = json.dumps(_auth_json(account_id, email, access_exp=access_exp))
     response = await async_client.post(
         "/api/accounts/import",
@@ -91,7 +93,7 @@ def _fail_refresh(monkeypatch, make_error: Callable[[], BaseException]) -> None:
     monkeypatch.setattr(AuthManager, "ensure_fresh", fake_ensure_fresh)
 
 
-def _access_token(account_id: str, email: str, *, access_exp: int) -> str:
+def _access_token(account_id: str, email: str, *, access_exp: int | float) -> str:
     tokens = cast(dict[str, object], _auth_json(account_id, email, access_exp=access_exp)["tokens"])
     return cast(str, tokens["accessToken"])
 
@@ -289,3 +291,114 @@ async def test_auth_share_serves_a_paused_account(async_client, share_settings, 
     assert response.status_code == 200
     assert response.json()["tokens"]["refresh_token"] == ""
     assert events == ["account_auth_shared"]
+
+
+@pytest.mark.asyncio
+async def test_auth_share_stops_when_account_disappears_during_refresh(
+    async_client, share_settings, monkeypatch
+) -> None:
+    share_settings()
+    access_exp = int(time.time()) + 3600
+    local_id = await _import(async_client, "acc_share_deleted", "shared@example.com", access_exp=access_exp)
+    events = _spy_audit(monkeypatch)
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False):
+        del self, account, force
+        async with SessionLocal() as session:
+            await session.execute(delete(Account).where(Account.id == local_id))
+            await session.commit()
+        raise RefreshError("transport_error", "boom", False)
+
+    monkeypatch.setattr(AuthManager, "ensure_fresh", fake_ensure_fresh)
+
+    response = await _share_request(async_client)
+
+    assert response.status_code == 404
+    assert _access_token("acc_share_deleted", "shared@example.com", access_exp=access_exp) not in response.text
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_auth_share_stops_when_refresh_returns_a_reauth_account(
+    async_client, share_settings, monkeypatch
+) -> None:
+    share_settings()
+    access_exp = int(time.time()) + 3600
+    local_id = await _import(async_client, "acc_share_turned_reauth", "shared@example.com", access_exp=access_exp)
+    events = _spy_audit(monkeypatch)
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False):
+        del self, force
+        await _set_status(local_id, AccountStatus.REAUTH_REQUIRED)
+        return account
+
+    monkeypatch.setattr(AuthManager, "ensure_fresh", fake_ensure_fresh)
+
+    response = await _share_request(async_client)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "account_reauth_required"
+    assert _access_token("acc_share_turned_reauth", "shared@example.com", access_exp=access_exp) not in response.text
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_auth_share_stops_when_account_deactivates_during_fallback(
+    async_client, share_settings, monkeypatch
+) -> None:
+    share_settings()
+    access_exp = int(time.time()) + 3600
+    local_id = await _import(async_client, "acc_share_turned_off", "shared@example.com", access_exp=access_exp)
+    events = _spy_audit(monkeypatch)
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False):
+        del self, account, force
+        await _set_status(local_id, AccountStatus.DEACTIVATED)
+        raise aiohttp.ClientConnectionError("boom")
+
+    monkeypatch.setattr(AuthManager, "ensure_fresh", fake_ensure_fresh)
+
+    response = await _share_request(async_client)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "account_reauth_required"
+    assert _access_token("acc_share_turned_off", "shared@example.com", access_exp=access_exp) not in response.text
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_auth_share_sanitizes_unknown_upstream_refresh_error_codes(
+    async_client, share_settings, monkeypatch, caplog
+) -> None:
+    share_settings()
+    await _import(async_client, "acc_share_sentinel", "shared@example.com", access_exp=int(time.time()) + 3600)
+    _fail_refresh(monkeypatch, lambda: RefreshError("sk-sentinel-SECRET123", "boom", False))
+    caplog.set_level(logging.WARNING, logger="app.modules.accounts.service")
+
+    response = await _share_request(async_client)
+
+    assert response.status_code == 200
+    assert "code=unrecognized" in caplog.text
+    assert "sk-sentinel-SECRET123" not in caplog.text
+
+
+@pytest.mark.parametrize(("remaining_ms", "expected_status"), [(300_000, 503), (300_001, 200)])
+@pytest.mark.asyncio
+async def test_auth_share_fallback_threshold_is_millisecond_exact(
+    async_client, share_settings, monkeypatch, remaining_ms, expected_status
+) -> None:
+    share_settings()
+    fixed_now = datetime(2026, 12, 12, 9, 0, 0)
+    monkeypatch.setattr("app.modules.accounts.service.utcnow", lambda: fixed_now)
+    access_exp = naive_utc_to_epoch(fixed_now) + remaining_ms / 1000
+    await _import(
+        async_client,
+        f"acc_share_boundary_{remaining_ms}",
+        "shared@example.com",
+        access_exp=access_exp,
+    )
+    _fail_refresh(monkeypatch, lambda: RefreshError("transport_error", "boom", False))
+
+    response = await _share_request(async_client)
+
+    assert response.status_code == expected_status

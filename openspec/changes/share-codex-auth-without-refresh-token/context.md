@@ -91,12 +91,24 @@ Both 503 bodies are the dashboard envelope produced by
   force-refreshed before it is served, so a node that re-fetches daily never
   receives one that lapses first.
 - **300 s failure floor.** A transient refresh failure falls back to the
-  stored token only while it expires more than 300 s from now. Handing out a
-  token that dies in seconds is worse than a clear `503`; the node retries and
-  the pool's refresh may succeed later.
+  stored token only while it expires more than 300 000 ms from now, compared
+  with millisecond precision. Handing out a token that dies in seconds is
+  worse than a clear `503`; the node retries and the pool's refresh may
+  succeed later.
+- **Eligibility is re-checked after refresh.** A forced refresh can outlive
+  the selection: the account may be deleted, marked for deletion, or turned
+  terminal by a concurrent writer (including a failed compare-and-set inside
+  `AuthManager`). The row that is about to be serialized is re-read; a
+  vanished or re-addressed row answers `404`, a delete-requested or terminal
+  row answers `503 account_reauth_required`. Credentials are never served
+  from the pre-refresh object.
 - **No token material in logs.** The warning carries the local account id and
-  a failure code (`RefreshError.code`, otherwise the exception class name).
-  It never carries access/refresh/id tokens or upstream response bodies.
+  a failure code. For a `RefreshError` that code is restricted to the codes
+  this codebase classifies (`PERMANENT_FAILURE_CODES`, claim-contention and
+  persist-conflict codes, `invalid_response`, `transport_error`,
+  `account_paused`, `http_<3 digits>`); arbitrary upstream error text is
+  logged as `unrecognized`. Non-`RefreshError` failures log the exception
+  class name. Token values and upstream response bodies are never logged.
 - **No new setting.** The route is off unless `CODEX_LB_CODEX_AUTH_SHARE_KEY`
   is set, and usable only for the comma-separated
   `CODEX_LB_CODEX_AUTH_SHARE_EMAILS` allowlist (PRINCIPLES.md P1: default off,
@@ -111,6 +123,9 @@ Both 503 bodies are the dashboard envelope produced by
 - Upstream unreachable / timeout / transient OAuth error:
   - stored token > 300 s: `200` with the stored token plus one warning;
   - otherwise: `503 auth_share_refresh_failed`.
+- Account deleted while the refresh runs → `404`, no credentials.
+- Account turns `reauth_required`/`deactivated` (or is marked for deletion)
+  while the refresh runs → `503 account_reauth_required`, no credentials.
 - Key unset → `404` (route disabled).
 - Missing or wrong bearer → `401`.
 
