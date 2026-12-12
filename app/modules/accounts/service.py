@@ -108,6 +108,14 @@ class AccountStateTransitionError(Exception):
     """Raised when an operator action is not valid for the account state."""
 
 
+class AuthShareUnavailableError(Exception):
+    """Raised when an allowlisted account exists but cannot serve a shareable token."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class AccountUsageResetCreditsUnavailableError(Exception):
     """Raised when a dashboard account cannot read upstream reset credits."""
 
@@ -502,20 +510,47 @@ class AccountsService:
         so a caller that re-fetches daily never holds one that lapses before then.
         """
         wanted = email.strip().lower()
-        candidates = [
+        matches = [
             account
             for account in await self._repo.list_accounts()
-            if account.email.strip().lower() == wanted
-            and account.delete_requested_at is None
-            and account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
+            if account.email.strip().lower() == wanted and account.delete_requested_at is None
+        ]
+        if not matches:
+            return None
+        candidates = [
+            account
+            for account in matches
+            if account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
         ]
         if not candidates:
-            return None
+            # The account exists but its credentials cannot be shared; the caller
+            # must re-authenticate it rather than create a duplicate.
+            raise AuthShareUnavailableError("Account requires re-authentication", code="account_reauth_required")
         account = max(candidates, key=lambda candidate: candidate.last_refresh)
         expires_ms = token_expiry_epoch_ms(self._encryptor.decrypt(account.access_token_encrypted)) or 0
         due_ms = naive_utc_to_epoch(utcnow() + _AUTH_SHARE_MIN_TTL) * 1000
         if expires_ms < due_ms and self._auth_manager is not None:
-            account = await self._auth_manager.ensure_fresh(account, force=True)
+            try:
+                account = await self._auth_manager.ensure_fresh(account, force=True)
+            except (RefreshError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if isinstance(exc, RefreshError) and exc.is_permanent:
+                    # AuthManager has already marked the account; a retry cannot
+                    # succeed until the operator re-authenticates it.
+                    raise AuthShareUnavailableError(
+                        "Account requires re-authentication", code="account_reauth_required"
+                    ) from exc
+                failure_code = exc.code if isinstance(exc, RefreshError) else type(exc).__name__
+                # Account id and failure code only: never log token material.
+                logger.warning("auth_share_refresh_failed account_id=%s code=%s", account.id, failure_code)
+                account = await self._repo.get_by_id_fresh(account.id) or account
+                # Hand out the stored token only while it stays valid long enough
+                # for the caller to re-fetch; otherwise the share is unsafe.
+                expires_ms = token_expiry_epoch_ms(self._encryptor.decrypt(account.access_token_encrypted)) or 0
+                fallback_due_ms = naive_utc_to_epoch(utcnow() + timedelta(seconds=300)) * 1000
+                if expires_ms <= fallback_due_ms:
+                    raise AuthShareUnavailableError(
+                        "Account access token could not be refreshed", code="auth_share_refresh_failed"
+                    ) from exc
         return CodexAuthJson(
             auth_mode="chatgpt",
             openai_api_key=None,
