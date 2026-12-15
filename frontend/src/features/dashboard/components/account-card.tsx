@@ -6,6 +6,7 @@ import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { useSmoothPercent } from "@/hooks/use-smooth-percent";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/status-badge";
+import { AccountErrorChip } from "@/features/accounts/components/account-error-summary";
 import {
   accountSubscriptionCredits,
   formatCreditValue,
@@ -162,7 +163,10 @@ export function AccountCard({ account, showAccountId = false, readOnly = false, 
             </p>
           ) : null}
         </div>
-        <StatusBadge status={status} />
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          <StatusBadge status={status} />
+          <AccountErrorChip accountId={account.accountId} />
+        </div>
       </div>
 
       {/* Quota bars */}

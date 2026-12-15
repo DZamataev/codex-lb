@@ -35,6 +35,15 @@ export function evictUsersManageQueries(client: QueryClient = defaultQueryClient
   }
 }
 
+/** Query keys served only to `accounts:read` holders (the 24h error summary). */
+export const ACCOUNTS_READ_QUERY_KEYS: readonly (readonly string[])[] = [["accounts", "error-summary"]];
+
+export function evictAccountsReadQueries(client: QueryClient = defaultQueryClient): void {
+  for (const queryKey of ACCOUNTS_READ_QUERY_KEYS) {
+    client.removeQueries({ queryKey: [...queryKey] });
+  }
+}
+
 /** Installs the access watchers; returns the unsubscribe function. */
 export function installAccessCacheEviction(client: QueryClient = defaultQueryClient): () => void {
   return useAuthStore.subscribe((state, previous) => {
@@ -43,9 +52,14 @@ export function installAccessCacheEviction(client: QueryClient = defaultQueryCli
     }
     const lostUsersManage =
       hasPermission(previous.permissions, "users:manage") && !hasPermission(state.permissions, "users:manage");
+    const lostAccountsRead =
+      hasPermission(previous.permissions, "accounts:read") && !hasPermission(state.permissions, "accounts:read");
     const accountChanged = (previous.user?.id ?? null) !== (state.user?.id ?? null);
     if (lostUsersManage || accountChanged) {
       evictUsersManageQueries(client);
+    }
+    if (lostAccountsRead || accountChanged) {
+      evictAccountsReadQueries(client);
     }
   });
 }

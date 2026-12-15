@@ -93,6 +93,7 @@ from app.db.session import (
 )
 from app.modules.accounts import api as accounts_api
 from app.modules.accounts import auth_share_api as accounts_auth_share_api
+from app.modules.accounts import error_summary_api as accounts_error_summary_api
 from app.modules.accounts.deletion import build_account_deletion_scheduler
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.usage_rollup_scheduler import build_account_usage_rollup_scheduler
@@ -1259,6 +1260,7 @@ def create_app() -> FastAPI:
     app.include_router(audit_api.router)
     app.include_router(accounts_api.router)
     app.include_router(accounts_auth_share_api.router)
+    app.include_router(accounts_error_summary_api.router)
     app.include_router(rate_limit_reset_credits_api.router)
     app.include_router(dashboard_api.router)
     app.include_router(usage_api.router)
