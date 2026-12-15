@@ -74,6 +74,7 @@ from app.core.errors import (
     OpenAIErrorDetail,
     OpenAIErrorEnvelope,
     ResponseFailedEvent,
+    is_upstream_usage_limit_message,
     openai_error,
     response_failed_event,
     synthetic_stream_failure_event,
@@ -120,6 +121,7 @@ from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import _await_cleanup_deferring_cancellation, _await_task_deferring_cancellation
 from app.core.utils.sse import (
     ParsedSseBlock,
+    extract_sse_event_type,
     format_local_sse_event,
     format_sse_event,
     parse_sse_data_json,
@@ -522,6 +524,7 @@ _UPSTREAM_TRACE_HEADER_ALLOWLIST = frozenset(
 _NATIVE_CODEX_ORIGINATORS = frozenset(
     {
         "Codex Desktop",
+        "ccodex-internal",
         "codex_atlas",
         "codex_chatgpt_desktop",
         "codex_cli_rs",
@@ -563,9 +566,12 @@ _WEBSOCKET_HANDSHAKE_ERROR_HINTS = (
     ("usage_not_included", "usage not included"),
     ("insufficient_quota", "insufficient quota"),
     ("quota_exceeded", "quota exceeded"),
-    ("usage_limit_reached", "usage limit reached"),
-    ("rate_limit_exceeded", "rate limit"),
 )
+# The generic throttling substring, kept out of the table above so the
+# account-scoped usage limit -- read by ``is_upstream_usage_limit_message``, so
+# the handshake and the failure classifier agree on what upstream said -- is
+# tried first. It is the weaker reading of a sentence that carries both.
+_WEBSOCKET_RATE_LIMIT_HINT = "rate limit"
 
 _EDGE_CHALLENGE_BODY_MARKERS = (
     "cf-chl-",
@@ -611,6 +617,7 @@ class UpstreamProxyRouteTrace:
     pool_id: str | None = None
     endpoint_id: str | None = None
     fallback_used: bool | None = None
+    http_status: int | None = None
 
     def record(self, *, route: ResolvedUpstreamRoute, fallback_used: bool) -> None:
         self.mode = route.mode
@@ -665,8 +672,14 @@ async def _service_circuit_breaker_context(
     *,
     settings: Settings | None = None,
     account_id: str | None = None,
+    deadline: asyncio.Timeout | None = None,
 ) -> AsyncGenerator[aiohttp.ClientResponse]:
-    """Wrap an async context manager with circuit breaker protection."""
+    """Wrap an async context manager with circuit breaker protection.
+
+    ``deadline`` is an enclosing ``asyncio.timeout`` scope. It cancels this
+    block before it converts to ``TimeoutError``, so an expired scope is
+    recorded here as a timeout; any other cancellation stays neutral.
+    """
     effective_settings = settings or get_settings()
     cb = _account_circuit_breaker(account_id, effective_settings)
     is_probe = False
@@ -689,6 +702,10 @@ async def _service_circuit_breaker_context(
             else:
                 await cb._record_success()
     except CircuitBreakerOpenError:
+        raise
+    except asyncio.CancelledError:
+        if cb is not None and deadline is not None and deadline.expired():
+            await _record_account_circuit_breaker_failure(cb, asyncio.TimeoutError("Request to upstream timed out"))
         raise
     except Exception as e:
         if cb is not None:
@@ -1469,6 +1486,10 @@ def _infer_websocket_handshake_error_code(status: int | None, message: str) -> s
     for code, hint in _WEBSOCKET_HANDSHAKE_ERROR_HINTS:
         if hint in lowered:
             return code
+    if is_upstream_usage_limit_message(message):
+        return "usage_limit_reached"
+    if _WEBSOCKET_RATE_LIMIT_HINT in lowered:
+        return "rate_limit_exceeded"
     if status == 401:
         return "invalid_api_key"
     if status == 404:
@@ -1667,11 +1688,15 @@ def _effective_compact_connect_timeout(configured_timeout_seconds: float) -> flo
     return max(0.001, min(configured_timeout_seconds, override))
 
 
-def _effective_compact_total_timeout() -> float | None:
-    # Override-only: the dashboard ``compact_request_budget_seconds`` (pushed by
-    # the compact service as a per-request override) is the sole total cap.
+def _effective_compact_total_timeout(configured_timeout_seconds: float | None) -> float | None:
+    # The per-request compact budget bounds the main path. An explicit upstream
+    # cap remains an operator escape hatch and can only shorten that budget.
     override = _COMPACT_TOTAL_TIMEOUT_OVERRIDE.get()
-    return None if override is None else max(0.001, override)
+    if configured_timeout_seconds is None:
+        return None if override is None else max(0.001, override)
+    if override is None:
+        return configured_timeout_seconds
+    return max(0.001, min(configured_timeout_seconds, override))
 
 
 def _effective_transcribe_connect_timeout(configured_timeout_seconds: float) -> float:
@@ -1767,13 +1792,24 @@ async def _iter_sse_events(
     resp: SSEResponse,
     idle_timeout_seconds: float,
     max_event_bytes: int,
+    *,
+    max_stream_bytes: int | None = None,
 ) -> AsyncGenerator[str, None]:
     if isinstance(resp, NativeEgressResponse) and resp.sse_framed:
         # Rust owns byte framing and upstream activity deadlines for this
         # attempt; waiting for an entire event here would time out active
         # streams that deliver a large event across many partial body reads.
+        stream_bytes = 0
         async with contextlib.aclosing(resp.iter_sse_events()) as events:
             async for event in events:
+                if max_stream_bytes is not None:
+                    stream_bytes += len(event.encode("utf-8"))
+                    if stream_bytes > max_stream_bytes:
+                        raise StreamEventTooLargeError(
+                            stream_bytes,
+                            max_stream_bytes,
+                            message=f"SSE stream exceeded {max_stream_bytes} bytes (received {stream_bytes} bytes)",
+                        )
                 yield event
         return
 
@@ -1796,6 +1832,7 @@ async def _iter_sse_events(
     buffer = bytearray()
     scanned = 0
     swallow_lf = False
+    stream_bytes = 0
     chunk_iterator = resp.content.iter_chunked(_SSE_READ_CHUNK_SIZE)
     iterator = chunk_iterator.__aiter__()
 
@@ -1815,6 +1852,15 @@ async def _iter_sse_events(
 
         if not chunk:
             continue
+
+        if max_stream_bytes is not None:
+            stream_bytes += len(chunk)
+            if stream_bytes > max_stream_bytes:
+                raise StreamEventTooLargeError(
+                    stream_bytes,
+                    max_stream_bytes,
+                    message=f"SSE stream exceeded {max_stream_bytes} bytes (received {stream_bytes} bytes)",
+                )
 
         buffer.extend(chunk)
         if swallow_lf:
@@ -2257,7 +2303,24 @@ def _error_payload_from_response_body(
     return openai_error("upstream_error", fallback_message)
 
 
-async def _error_payload_from_response(resp: ErrorResponse) -> OpenAIErrorEnvelope:
+async def _error_payload_from_response(
+    resp: ErrorResponse, *, max_body_bytes: int | None = None
+) -> OpenAIErrorEnvelope:
+    if max_body_bytes is not None:
+        body = bytearray()
+        try:
+            async with asyncio.timeout(_effective_stream_timeout(get_settings().stream_idle_timeout_seconds, "idle")):
+                async for chunk in _CodexSSEContent(resp).iter_chunked(4096):
+                    if len(body) + len(chunk) > max_body_bytes:
+                        return openai_error("upstream_http_error", "Upstream rejected the request.")
+                    body.extend(chunk)
+        except TimeoutError:
+            return openai_error("upstream_http_error", "Upstream rejected the request.")
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return openai_error("upstream_http_error", "Upstream rejected the request.")
+        return _error_payload_from_response_body(resp, data=data, text=None)
     data, text = await _error_response_body(resp)
     return _error_payload_from_response_body(resp, data=data, text=text)
 
@@ -2490,11 +2553,24 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
     return payload
 
 
-def _format_normalized_stream_event(payload: dict[str, JsonValue], normalized: dict[str, JsonValue]) -> str:
+def _format_normalized_stream_event(
+    payload: dict[str, JsonValue], normalized: dict[str, JsonValue], *, source_block: str | None = None
+) -> str:
     block = format_sse_event(normalized)
+    is_upstream_keepalive = payload.get("type") == "codex.keepalive" or (
+        source_block is not None
+        and (
+            isinstance(source_block, ParsedSseBlock)
+            and source_block.is_upstream_keepalive
+            or extract_sse_event_type(source_block) == "codex.keepalive"
+        )
+    )
     # Error normalization creates a local response ID, but upstream activity occurred.
-    if normalized is not payload and normalized.get("type") == "response.failed":
-        return ParsedSseBlock(block, normalized, response_id_is_local=True)
+    response_id_is_local = normalized is not payload and normalized.get("type") == "response.failed"
+    if response_id_is_local or is_upstream_keepalive:
+        return ParsedSseBlock(
+            block, normalized, response_id_is_local=response_id_is_local, is_upstream_keepalive=is_upstream_keepalive
+        )
     return block
 
 
@@ -2536,7 +2612,7 @@ def _normalize_stream_payload_for_http_block(
         return event_block, event_type if isinstance(event_type, str) else None
     normalized_type = normalized.get("type")
     event_type = normalized_type if isinstance(normalized_type, str) else None
-    return _format_normalized_stream_event(payload, normalized), event_type
+    return _format_normalized_stream_event(payload, normalized, source_block=event_block), event_type
 
 
 def _non_streaming_response_event(payload: JsonValue) -> tuple[str, str]:
@@ -4000,6 +4076,9 @@ async def stream_responses(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
+    max_sse_event_bytes: int | None = None,
+    error_body_max_bytes: int | None = None,
+    max_stream_bytes: int | None = None,
 ) -> AsyncGenerator[str, None]:
     effective_allow_direct_egress = allow_direct_egress or (route is None and session is not None)
     # aclosing() at every hop lets a consumer's aclose() reach the upstream
@@ -4027,6 +4106,9 @@ async def stream_responses(
                 native_egress_client=native_egress_client,
                 synthesize_routing_hint=synthesize_routing_hint,
                 thread_cache_identity=thread_cache_identity,
+                max_sse_event_bytes=MAX_SSE_EVENT_BYTES if max_sse_event_bytes is None else max_sse_event_bytes,
+                error_body_max_bytes=error_body_max_bytes,
+                max_stream_bytes=max_stream_bytes,
             )
         ) as upstream_events,
     ):
@@ -4060,6 +4142,10 @@ async def _stream_responses_with_session(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
+    *,
+    max_sse_event_bytes: int,
+    error_body_max_bytes: int | None = None,
+    max_stream_bytes: int | None = None,
 ) -> AsyncGenerator[str, None]:
     settings = with_dashboard_overrides(get_settings())
     headers = apply_codex_installation_headers(
@@ -4262,7 +4348,7 @@ async def _stream_responses_with_session(
                 }
                 if not non_streaming_http:
                     request_kwargs["native_sse"] = NativeSseOptions(
-                        effective_idle_timeout, MAX_SSE_EVENT_BYTES, interpret_responses=True
+                        effective_idle_timeout, max_sse_event_bytes, interpret_responses=True
                     )
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
@@ -4282,6 +4368,8 @@ async def _stream_responses_with_session(
                 # raw-content adapter is only needed for Python transports.
                 resp = raw_resp if isinstance(raw_resp, NativeEgressResponse) else _CodexSSEResponse(raw_resp)
                 status_code = resp.status
+                if route_trace is not None:
+                    route_trace.http_status = resp.status
                 last_stream_activity_at = time.monotonic()
                 # Error responses (429/403) carry the saturated-window
                 # snapshot — exactly when freshness matters most — so headers
@@ -4294,7 +4382,11 @@ async def _stream_responses_with_session(
                     )
                 if resp.status >= 400:
                     if raise_for_status:
-                        error_payload = await _error_payload_from_response(resp)
+                        error_payload = (
+                            await _error_payload_from_response(resp, max_body_bytes=error_body_max_bytes)
+                            if error_body_max_bytes is not None
+                            else await _error_payload_from_response(resp)
+                        )
                         error_code, error_message = _error_details_from_envelope(error_payload)
                         retry_after_header = _safe_retry_after_header(getattr(raw_resp, "headers", None))
                         archive_json(
@@ -4355,7 +4447,8 @@ async def _stream_responses_with_session(
                     _iter_sse_events(
                         cast(SSEResponse, resp),
                         effective_idle_timeout,
-                        MAX_SSE_EVENT_BYTES,
+                        max_sse_event_bytes,
+                        max_stream_bytes=max_stream_bytes,
                     )
                 ) as routed_events:
                     async for event_block in routed_events:
@@ -4416,7 +4509,7 @@ async def _stream_responses_with_session(
                             response_head_timeout_seconds=current_timeout.sock_read,
                             proxy_url=resolve_http_proxy_from_env(url),
                             sse=(
-                                NativeSseOptions(effective_idle_timeout, MAX_SSE_EVENT_BYTES, interpret_responses=True)
+                                NativeSseOptions(effective_idle_timeout, max_sse_event_bytes, interpret_responses=True)
                                 if not non_streaming_http
                                 else None
                             ),
@@ -4443,6 +4536,8 @@ async def _stream_responses_with_session(
             account_id=account_id,
         ) as resp:
             status_code = resp.status
+            if route_trace is not None:
+                route_trace.http_status = resp.status
             last_stream_activity_at = time.monotonic()
             if not suppress_live_usage:
                 publish_live_usage(
@@ -4452,7 +4547,11 @@ async def _stream_responses_with_session(
                 )
             if resp.status >= 400:
                 if raise_for_status:
-                    error_payload = await _error_payload_from_response(resp)
+                    error_payload = (
+                        await _error_payload_from_response(resp, max_body_bytes=error_body_max_bytes)
+                        if error_body_max_bytes is not None
+                        else await _error_payload_from_response(resp)
+                    )
                     error_code, error_message = _error_details_from_envelope(error_payload)
                     retry_after_header = _safe_retry_after_header(getattr(resp, "headers", None))
                     archive_json(
@@ -4513,7 +4612,8 @@ async def _stream_responses_with_session(
                 _iter_sse_events(
                     resp,
                     effective_idle_timeout,
-                    MAX_SSE_EVENT_BYTES,
+                    max_sse_event_bytes,
+                    max_stream_bytes=max_stream_bytes,
                 )
             ) as direct_events:
                 async for event_block in direct_events:
@@ -4669,7 +4769,7 @@ async def _stream_responses_with_session(
                         effective_total_timeout=(remaining_request_timeout or settings.proxy_request_budget_seconds),
                         effective_connect_timeout=effective_connect_timeout,
                         effective_idle_timeout=effective_idle_timeout,
-                        max_event_bytes=MAX_SSE_EVENT_BYTES,
+                        max_event_bytes=max_sse_event_bytes,
                         raise_for_status=raise_for_status,
                         account_id=account_id,
                         route=route,
@@ -5235,7 +5335,8 @@ class _CompactCommandTransport:
             replace=_replace_header_preserving_position,
         )
         pre_request_started_at = time.monotonic()
-        compact_timeout_seconds = _effective_compact_total_timeout()
+        compact_timeout_seconds = _effective_compact_total_timeout(settings.compact_request_budget_seconds)
+        compact_idle_timeout_seconds = _effective_compact_total_timeout(None) or settings.stream_idle_timeout_seconds
         effective_connect_timeout = _effective_compact_connect_timeout(settings.upstream_connect_timeout_seconds)
         payload_dict = _responses_compact_payload_for_responses_endpoint(self.payload)
         payload_dict["store"] = False
@@ -5319,7 +5420,7 @@ class _CompactCommandTransport:
             headers=upstream_headers,
         )
         sse_options = NativeSseOptions(
-            compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+            compact_idle_timeout_seconds,
             MAX_SSE_EVENT_BYTES,
             content_type_aware=True,
             collect_compact=True,
@@ -5354,6 +5455,8 @@ class _CompactCommandTransport:
             ) as python_response:
                 yield python_response
 
+        compact_deadline = asyncio.timeout(compact_timeout_seconds)
+
         @asynccontextmanager
         async def _response_context() -> AsyncGenerator[
             aiohttp.ClientResponse | NativeEgressResponse | _CodexSSEResponse
@@ -5363,6 +5466,7 @@ class _CompactCommandTransport:
                     cast(AsyncContextManager[aiohttp.ClientResponse], _direct_response_context()),
                     settings=settings,
                     account_id=self.account_id,
+                    deadline=compact_deadline,
                 ) as response:
                     yield response
                 return
@@ -5407,7 +5511,8 @@ class _CompactCommandTransport:
                             raise cancellation
 
         try:
-            async with _response_context() as resp:
+            # Native-to-aiohttp and routed fallback must share the budget with response reads.
+            async with compact_deadline, _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:
@@ -5442,7 +5547,7 @@ class _CompactCommandTransport:
                 try:
                     data = await _compact_response_payload_from_success_response(
                         resp,
-                        idle_timeout_seconds=compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+                        idle_timeout_seconds=compact_idle_timeout_seconds,
                         max_event_bytes=MAX_SSE_EVENT_BYTES,
                     )
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -5602,8 +5707,11 @@ class _CompactCommandTransport:
                 include_permanent_dns=not is_proxy_endpoint_failure(exc),
             )
             error_message = message
-            retryable_same_contract = is_pre_dispatch_connection_failure(exc)
-            failure_phase = "connect" if retryable_same_contract else "request"
+            retryable_same_contract = status_code is None and is_pre_dispatch_connection_failure(exc)
+            if status_code is not None:
+                failure_phase = "body_read"
+            else:
+                failure_phase = "connect" if retryable_same_contract else "request"
             failure_detail = message
             failure_exception_type = type(exc).__name__
             raise ProxyResponseError(
@@ -5613,6 +5721,7 @@ class _CompactCommandTransport:
                 retryable_same_contract=retryable_same_contract,
                 failure_detail=failure_detail,
                 failure_exception_type=failure_exception_type,
+                upstream_status_code=status_code,
                 failed_session=_failed_shared_session_for_process_network_error(error_code, self.session),
             ) from exc
         except OSError as exc:

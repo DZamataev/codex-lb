@@ -35,6 +35,7 @@ from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.locks import fast_lock
+from app.core.utils.retry import parse_retry_after
 from app.core.utils.sse import sse_event_type_from_block
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import (
@@ -42,6 +43,7 @@ from app.modules.api_keys.service import (
     ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
+from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
@@ -676,11 +678,19 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        is_local: bool = False,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.is_local = is_local
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -971,21 +981,28 @@ class _DeferredKeyedStreamHealthPenalty:
 
     def error_at_settlement(self, now: float) -> UpstreamError | None:
         """Keep a quota deadline relative to the original rejection."""
-        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
-            return self.error
         failure = classify_upstream_failure(
             error_code=self.code, error=self.error, http_status=None, phase="first_event"
         )
         if failure["failure_class"] not in {"rate_limit", "quota"}:
             return self.error
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
-        if deadline is not None and deadline <= now:
+        has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
+        message_delay = parse_retry_after(self.error.get("message", ""))
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
+        if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
+            deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
+        if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
+            return self.error
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
+        if message_delay is not None:
+            error["ignore_message_retry_after"] = True
         return error
 
 
@@ -1004,9 +1021,30 @@ class _HTTPBridgeResponseCreateAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class _HTTPBridgeRetryCircuitProbeClaim:
+    owner: object
+    episode: tuple[float, int, int, int]
+
+    @classmethod
+    def capture(cls, owner: object | None) -> _HTTPBridgeRetryCircuitProbeClaim | None:
+        episode = getattr(owner, "claimed_half_open_episode", None)
+        generation = getattr(owner, "claimed_half_open_generation", 0)
+        if (
+            owner is None
+            or not isinstance(episode, tuple)
+            or len(episode) != 3
+            or not isinstance(generation, int)
+            or generation <= 0
+        ):
+            return None
+        return cls(owner=owner, episode=(episode[0], episode[1], episode[2], generation))
+
+
+@dataclass(frozen=True, slots=True)
 class _HTTPBridgeRetryCircuitAttemptSelection:
     kind: Literal["absent", "eligible", "recorded", "settled", "ineligible"]
     attempts: tuple[_HTTPBridgeResponseCreateAttempt, ...] = ()
+    probe_claim: _HTTPBridgeRetryCircuitProbeClaim | None = None
 
     def __post_init__(self) -> None:
         carries_attempts = self.kind in {"eligible", "recorded", "settled"}
@@ -1108,9 +1146,10 @@ class _WebSocketRequestState:
     # replay when the replacement upstream socket also closes cleanly before
     # producing any response event.
     clean_close_replay_count: int = 0
-    clean_close_retry_in_progress: bool = False
-    clean_close_retry_result: bool | None = None
-    clean_close_retry_close_generation: int | None = None
+    pending_close_replay: Literal["clean", "transport"] | None = None
+    close_replay_result: bool | None = None
+    close_replay_generation: int | None = None
+    pending_reader_terminal_settlement: bool = False
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
     force_refresh_account_id: str | None = None
@@ -1163,6 +1202,14 @@ class _WebSocketRequestState:
     denied_proxy_injected_anchor_fence_was_already_denied: bool = False
     expose_stale_previous_response_classifier: bool = False
     fresh_upstream_request_text: str | None = None
+    # Exact JSON frame most recently dispatched upstream for this request; used
+    # by invalid_encrypted_content rejection tracking so retained full-history
+    # bodies (e.g. ``fresh_upstream_request_text``) are never blacklisted when
+    # a trimmed frame was what upstream actually rejected.
+    last_dispatched_request_text: str | None = None
+    # True while a caller-owned retry (e.g. invalid_encrypted_content recovery)
+    # retains an upstream terminal event to forward if reconnect fails.
+    preserve_upstream_terminal_on_retry_failure: bool = False
     # True only when ``fresh_upstream_request_text`` contains a *safe* pre-
     # injection form of this request that can be replayed as a fresh turn.
     # Durable-anchor injection captures the original unanchored full-resend
@@ -1172,6 +1219,8 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # Verified prefix boundary before direct-WebSocket anchor injection.
+    fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /
     # ``fresh_upstream_request_text`` on the HTTP bridge submit path. The stamp
     # is re-applied at several submit and retry sites; these fields remember the
@@ -1194,10 +1243,18 @@ class _WebSocketRequestState:
     verified_stale_anchor_retry_circuit_key: _HTTPBridgeSessionKey | None = None
     verified_stale_anchor_retry_circuit_generation: tuple[int, float, int, float, int, float, float] | None = None
     verified_stale_anchor_quarantine_generation: int | None = None
+    verified_stale_anchor_quarantine_local_failure_fence: int | None = None
     # The exact half-open lease this request's admission claimed (0.0 when
     # it claimed none); released by the submit finalizer whenever the probe
     # was never dispatched, so no pre-dispatch exit can strand the lease.
     claimed_half_open_until: float = 0.0
+    # Process-local lease generation paired with ``claimed_half_open_until``;
+    # a reused request/session token must not return a later probe.
+    claimed_half_open_generation: int = 0
+    # Durable retry-circuit episode observed when this request claimed the
+    # process-local half-open probe. A completion uses it to avoid settling a
+    # replacement probe that reused the same hard key.
+    claimed_half_open_episode: tuple[float, int, int] | None = None
     # True while the submit owns an admission-waiter registration taken at
     # submit entry, before the retry-circuit gate, that the dispatch path has
     # not yet taken over. It keeps the turn visible to a concurrent
@@ -1291,6 +1348,14 @@ class _WebSocketRequestState:
     # continuity index/request-log lookup. Identifier syntax is never used as
     # an ownership signal, so ``None`` leaves configured source routing intact.
     previous_response_owner_account_id: str | None = None
+    # Registered alias evidence, separate from injected or fallback preferences.
+    # Refreshed and reconciled before either direct-WebSocket source guard.
+    turn_state_owner_account_id: str | None = None
+    # Cache the first model-source ownership lookup for this response.create.
+    # A catalog failure is a distinct result: it preserves the pre-guard
+    # subscription-selection behavior and must not be re-resolved later in the
+    # same request with a different outcome.
+    source_model_ownership: ResponsesModelSourceOwnership | None = None
     response_create_gate_acquired: bool = False
     response_create_gate: asyncio.Semaphore | None = None
     response_create_admission: AdmissionLease | None = None
@@ -1305,6 +1370,8 @@ class _WebSocketRequestState:
     pending_function_call_ids: list[str] = field(default_factory=list)
     pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     added_tool_call_types: dict[str, str] = field(default_factory=dict)
+    pending_tool_call_identities: dict[str, str] = field(default_factory=dict)
+    downstream_tool_call_identities: dict[str, str] = field(default_factory=dict)
     tool_call_manifest_invalid: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     input_item_count: int = 0
@@ -1405,7 +1472,7 @@ class _HTTPBridgeOwnerForward:
     key: _HTTPBridgeSessionKey
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
     headers: dict[str, str]
@@ -1491,6 +1558,15 @@ class _HTTPBridgeSession:
     handoff_in_progress: bool = False
     handoff_future: asyncio.Future["_HTTPBridgeSession"] | None = None
     account_lease: AccountLease | None = None
+    # A replacement lease can be acquired before the new websocket is
+    # installed. If its first release attempt is interrupted, retain the
+    # handle on the detached session so the single close owner can drain it
+    # instead of losing capacity accounting.
+    pending_account_lease_releases: list[AccountLease] = field(default_factory=list)
+    pending_durable_session_release: bool = False
+    pending_durable_session_release_request_states: list[_WebSocketRequestState] = field(default_factory=list)
+    durable_session_release_in_progress: bool = False
+    durable_session_release_task: asyncio.Task[None] | None = None
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     settled_terminal_response_ids: dict[str, None] = field(default_factory=dict)
@@ -1766,6 +1842,20 @@ def _mark_response_create_attempt_observed(
         attempt.response_observed = True
         if event_type not in {"response.failed", "response.incomplete"}:
             attempt.non_terminal_response_observed = True
+
+
+def _disarm_response_create_attempt(request_state: _WebSocketRequestState | None) -> None:
+    if request_state is None:
+        return
+    attempt = request_state.response_create_attempt
+    if attempt is not None:
+        attempt.disarmed = True
+
+
+async def _disarm_pending_response_create_attempts(session: _HTTPBridgeSession) -> None:
+    async with session.pending_lock:
+        for request_state in session.pending_requests:
+            _disarm_response_create_attempt(request_state)
 
 
 def _record_response_event(
