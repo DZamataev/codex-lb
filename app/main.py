@@ -94,6 +94,7 @@ from app.db.session import (
 from app.modules.accounts import api as accounts_api
 from app.modules.accounts import auth_share_api as accounts_auth_share_api
 from app.modules.accounts import error_summary_api as accounts_error_summary_api
+from app.modules.accounts.auto_preserve_scheduler import build_account_auto_preserve_scheduler
 from app.modules.accounts.deletion import build_account_deletion_scheduler
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.usage_rollup_scheduler import build_account_usage_rollup_scheduler
@@ -860,6 +861,7 @@ async def lifespan(app: FastAPI):
     automations_scheduler = build_automations_scheduler()
     rate_limit_reset_credits_scheduler = build_rate_limit_reset_credits_scheduler()
     account_usage_rollup_scheduler = build_account_usage_rollup_scheduler()
+    account_auto_preserve_scheduler = build_account_auto_preserve_scheduler()
     read_snapshot_scheduler = build_read_snapshot_scheduler()
     account_deletion_scheduler = build_account_deletion_scheduler()
     data_retention_scheduler = build_data_retention_scheduler()
@@ -879,6 +881,7 @@ async def lifespan(app: FastAPI):
     await automations_scheduler.start()
     await rate_limit_reset_credits_scheduler.start()
     await account_usage_rollup_scheduler.start()
+    await account_auto_preserve_scheduler.start()
     await read_snapshot_scheduler.start()
     await account_deletion_scheduler.start()
     await data_retention_scheduler.start()
@@ -1141,6 +1144,7 @@ async def lifespan(app: FastAPI):
         await stop_live_usage_ingestor(live_usage_ingestor)
         await rate_limit_reset_credits_scheduler.stop()
         await account_usage_rollup_scheduler.stop()
+        await account_auto_preserve_scheduler.stop()
         await account_deletion_scheduler.stop()
         await data_retention_scheduler.stop()
         await telemetry_scheduler.stop()

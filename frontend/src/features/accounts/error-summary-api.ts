@@ -37,6 +37,8 @@ export type AccountErrorSummaryResponse = z.infer<typeof AccountErrorSummaryResp
 
 export const ACCOUNT_ERROR_SUMMARY_QUERY_KEY = ["accounts", "error-summary"] as const;
 
+// 20 errors and 10% are mirrored by ERROR_ALERT_MIN_* in app/modules/request_logs/error_summary.py
+// (also the auto-preserve floor); keep both sides in step.
 const CHIP_MIN_ERRORS = 20;
 const CHIP_FLEET_MULTIPLIER = 3;
 

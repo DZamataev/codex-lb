@@ -172,6 +172,23 @@ class Account(Base):
     member_hold_until: Mapped[int | None] = mapped_column(Integer, nullable=True)
     member_hold_level: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     member_hold_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    # Automatic preserve on sustained own faults (app/modules/accounts/auto_preserve.py).
+    # Opt-in per account (members default on); only faults at or after
+    # ``auto_preserve_armed_at`` count. ``auto_preserved_at`` and the stats are
+    # the marker of the last automatic switch and stay until an operator change.
+    auto_preserve_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=false(),
+        nullable=False,
+    )
+    auto_preserve_armed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_preserved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_preserve_previous_policy: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    auto_preserve_fault_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    auto_preserve_attempt_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Up to three effective fault codes, most frequent first, comma-separated.
+    auto_preserve_top_codes: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     api_key_assignments: Mapped[list["ApiKeyAccountAssignment"]] = relationship(
         "ApiKeyAccountAssignment",

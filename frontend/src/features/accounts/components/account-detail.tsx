@@ -50,6 +50,7 @@ export type AccountDetailProps = {
     accountId: string,
     routingPolicy: AccountRoutingPolicy,
   ) => void;
+  onAutoPreserveChange?: (accountId: string, enabled: boolean) => void;
   onSecurityWorkAuthorizedChange: (accountId: string, enabled: boolean) => void;
   upstreamProxyAdmin?: UpstreamProxyAdmin | null;
   onProxyBindingSave?: (accountId: string, payload: AccountProxyBindingRequest) => Promise<unknown>;
@@ -77,6 +78,7 @@ export function AccountDetail({
   showResetCreditExpiryBadge = true,
   onLimitWarmupChange,
   onRoutingPolicyChange,
+  onAutoPreserveChange,
   onSecurityWorkAuthorizedChange,
   upstreamProxyAdmin = null,
   onProxyBindingSave,
@@ -217,6 +219,7 @@ export function AccountDetail({
         showResetCreditExpiryBadge={showResetCreditExpiryBadge}
         onLimitWarmupChange={onLimitWarmupChange}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onAutoPreserveChange={onAutoPreserveChange}
         onSecurityWorkAuthorizedChange={onSecurityWorkAuthorizedChange}
       />
     </div>

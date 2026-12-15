@@ -89,6 +89,14 @@ const AccountMemberHoldSchema = z.object({
   awaitingCheck: z.boolean().default(false),
 });
 
+const AccountAutoPreserveStatusSchema = z.object({
+  preservedAt: z.iso.datetime({ offset: true }),
+  previousPolicy: z.enum(["normal", "burn_first", "preserve"]),
+  faultCount: z.number().int().nonnegative(),
+  attemptCount: z.number().int().nonnegative(),
+  topCodes: z.array(z.string()).default([]),
+});
+
 export const AccountSummarySchema = z.object({
   subscriptionExpiresOn: z.iso.date().nullable().optional(),
   sellerUrl: z.string().nullable().optional(),
@@ -133,6 +141,8 @@ export const AccountSummarySchema = z.object({
   apiKeyConfigured: z.boolean().optional(),
   memberHold: AccountMemberHoldSchema.nullable().optional(),
   memberUsageStaleSince: z.iso.datetime({ offset: true }).nullable().optional(),
+  autoPreserveEnabled: z.boolean().optional(),
+  autoPreserve: AccountAutoPreserveStatusSchema.nullable().optional(),
 });
 
 const RateLimitResetCreditItemSchema = z.object({
@@ -313,6 +323,15 @@ export const AccountRoutingPolicyUpdateResponseSchema = z.object({
   routingPolicy: AccountRoutingPolicySchema,
 });
 
+export const AccountAutoPreserveUpdateRequestSchema = z.object({
+  enabled: z.boolean(),
+});
+
+export const AccountAutoPreserveUpdateResponseSchema = z.object({
+  accountId: z.string(),
+  enabled: z.boolean(),
+});
+
 export const CodexLbMemberCreateRequestSchema = z.object({
   alias: z.string().trim().min(1).max(255),
   baseUrl: z.string().trim().min(1).max(2048),
@@ -414,6 +433,7 @@ export type ConsumeRateLimitResetCreditResponse = z.infer<
 >;
 export type AccountRoutingPolicy = z.infer<typeof AccountRoutingPolicySchema>;
 export type AccountMemberHold = z.infer<typeof AccountMemberHoldSchema>;
+export type AccountAutoPreserveStatus = z.infer<typeof AccountAutoPreserveStatusSchema>;
 export type CodexLbMemberCreateRequest = z.input<typeof CodexLbMemberCreateRequestSchema>;
 export type CodexLbMemberUpdateRequest = z.infer<typeof CodexLbMemberUpdateRequestSchema>;
 export type AccountAliasResponse = z.infer<typeof AccountAliasResponseSchema>;

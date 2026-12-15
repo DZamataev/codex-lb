@@ -20,6 +20,12 @@ from app.core.utils.time import utcnow
 from app.db.models import Account, RequestLog
 
 ERROR_SUMMARY_WINDOW = timedelta(hours=24)
+# Alert floor shared by the dashboard chip (frontend ``CHIP_MIN_ERRORS`` and its
+# 10% rule in error-summary-api.ts) and the automatic preserve rule
+# (app/modules/accounts/auto_preserve.py): at least this many counted errors and
+# at least this share of the attempts, compared as exact integers.
+ERROR_ALERT_MIN_COUNT = 20
+ERROR_ALERT_MIN_RATE_PERCENT = 10
 
 AUTH_CODES = frozenset(
     {
@@ -74,6 +80,8 @@ class ErrorClassCount:
     error_class: str
     count: int
     top_codes: tuple[str, ...] = ()
+    # Every effective code of the class with its row count, most frequent first.
+    code_counts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,21 +206,25 @@ def classify_error_class(
     return "other"
 
 
-def _ordered_top_codes(code_counts: dict[str, int]) -> tuple[str, ...]:
-    ordered = sorted(code_counts.items(), key=lambda item: (-item[1], item[0]))
-    return tuple(code for code, _count in ordered[:3])
+def ordered_code_counts(code_counts: dict[str, int]) -> tuple[tuple[str, int], ...]:
+    """Codes by descending count, ties by code, so top-code lists are deterministic."""
+    return tuple(sorted(code_counts.items(), key=lambda item: (-item[1], item[0])))
 
 
 def _ordered_classes(accumulator: _AccountErrorAccumulator) -> tuple[ErrorClassCount, ...]:
     ordered = sorted(accumulator.class_counts.items(), key=lambda item: (-item[1], item[0]))
-    return tuple(
-        ErrorClassCount(
-            error_class=error_class,
-            count=count,
-            top_codes=_ordered_top_codes(accumulator.class_code_counts.get(error_class, {})),
+    classes: list[ErrorClassCount] = []
+    for error_class, count in ordered:
+        code_counts = ordered_code_counts(accumulator.class_code_counts.get(error_class, {}))
+        classes.append(
+            ErrorClassCount(
+                error_class=error_class,
+                count=count,
+                top_codes=tuple(code for code, _count in code_counts[:3]),
+                code_counts=code_counts,
+            )
         )
-        for error_class, count in ordered
-    )
+    return tuple(classes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +339,34 @@ async def _list_summary_accounts(session: AsyncSession) -> list[tuple[str, str]]
     return [(str(row.id), str(row.kind or "chatgpt")) for row in rows]
 
 
+async def load_account_error_summary(
+    session: AsyncSession,
+    *,
+    account_id: str,
+    kind: str,
+    since: datetime,
+    until: datetime,
+) -> AccountErrorSummaryData:
+    """Summarize one account's raw attempts in ``[since, until)`` (same rules as the 24h view)."""
+    stmt = account_error_groups_stmt(account_id, since, until)
+    rows = (await session.execute(stmt)).all()
+    groups = [
+        _ErrorGroup(
+            status=str(row.status),
+            error_code=row.error_code,
+            upstream_error_code=row.upstream_error_code,
+            upstream_status_code=row.upstream_status_code,
+            error_message=row.error_message,
+            row_count=int(row.row_count),
+            last_at=row.last_at,
+        )
+        for row in rows
+    ]
+    accumulator = _AccountErrorAccumulator()
+    _accumulate_groups(accumulator, groups)
+    return _account_to_summary(account_id, kind, accumulator)
+
+
 async def load_error_summary(
     session: AsyncSession,
     *,
@@ -340,23 +380,9 @@ async def load_error_summary(
     total_errors = 0
     total_requests = 0
     for account_id, kind in accounts:
-        stmt = account_error_groups_stmt(account_id, since, generated_at)
-        rows = (await session.execute(stmt)).all()
-        groups = [
-            _ErrorGroup(
-                status=str(row.status),
-                error_code=row.error_code,
-                upstream_error_code=row.upstream_error_code,
-                upstream_status_code=row.upstream_status_code,
-                error_message=row.error_message,
-                row_count=int(row.row_count),
-                last_at=row.last_at,
-            )
-            for row in rows
-        ]
-        accumulator = _AccountErrorAccumulator()
-        _accumulate_groups(accumulator, groups)
-        summary = _account_to_summary(account_id, kind, accumulator)
+        summary = await load_account_error_summary(
+            session, account_id=account_id, kind=kind, since=since, until=generated_at
+        )
         summaries.append(summary)
         total_errors += summary.error_count
         total_requests += summary.request_count

@@ -7,6 +7,8 @@ import {
   AccountAliasRequestSchema,
   AccountAliasResponseSchema,
   AccountAuthExportResponseSchema,
+  AccountAutoPreserveUpdateRequestSchema,
+  AccountAutoPreserveUpdateResponseSchema,
   AccountImportResponseSchema,
   AccountLimitWarmupUpdateRequestSchema,
   AccountLimitWarmupUpdateResponseSchema,
@@ -133,6 +135,15 @@ export function updateAccountRoutingPolicy(
   return put(
     `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/routing-policy`,
     AccountRoutingPolicyUpdateResponseSchema,
+    { body: payload },
+  );
+}
+
+export function updateAccountAutoPreserve(accountId: string, enabled: boolean) {
+  const payload = AccountAutoPreserveUpdateRequestSchema.parse({ enabled });
+  return put(
+    `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/auto-preserve`,
+    AccountAutoPreserveUpdateResponseSchema,
     { body: payload },
   );
 }

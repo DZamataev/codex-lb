@@ -17,6 +17,7 @@ import type {
   AccountRoutingPolicy,
   AccountSummary,
 } from "@/features/accounts/schemas";
+import { isAutoPreserved } from "@/features/accounts/auto-preserve";
 import { normalizeStatus } from "@/utils/account-status";
 import { formatCompactAccountId } from "@/utils/account-identifiers";
 import {
@@ -141,6 +142,7 @@ export function AccountListItem({
         {showRoutingPolicy ? (
           <RoutingPolicyBadge
             policy={account.routingPolicy as AccountRoutingPolicy | undefined}
+            autoPreserved={isAutoPreserved(account)}
           />
         ) : null}
         {account.securityWorkAuthorized === true ? (
@@ -203,8 +205,10 @@ function hostOf(url: string | null | undefined): string | null {
 
 function RoutingPolicyBadge({
   policy,
+  autoPreserved = false,
 }: {
   policy: AccountRoutingPolicy | undefined;
+  autoPreserved?: boolean;
 }) {
   const { t } = useTranslation();
   if (policy === "burn_first") {
@@ -226,6 +230,15 @@ function RoutingPolicyBadge({
       >
         <Shield className="h-3 w-3" aria-hidden="true" />
         {t("common.routingPolicies.preserve")}
+        {autoPreserved ? (
+          <span
+            data-testid="routing-policy-auto"
+            title={t("accounts.listItem.autoPreservedTitle")}
+            className="text-[10px] font-normal opacity-80"
+          >
+            · {t("accounts.listItem.autoPreserved")}
+          </span>
+        ) : null}
       </Badge>
     );
   }

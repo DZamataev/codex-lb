@@ -119,6 +119,7 @@ describe("AccountsPage error chip", () => {
       subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
       redeemAllResetCreditsMutation: idleMutation(),
     });
@@ -182,6 +183,7 @@ describe("AccountsPage error chip", () => {
       subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
       redeemAllResetCreditsMutation: idleMutation(),
     });
@@ -238,6 +240,7 @@ describe("AccountsPage error chip", () => {
       subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
       redeemAllResetCreditsMutation: idleMutation(),
     });

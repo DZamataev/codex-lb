@@ -32,6 +32,8 @@ from app.modules.accounts.schemas import (
     AccountAliasRequest,
     AccountAliasResponse,
     AccountAuthExportResponse,
+    AccountAutoPreserveUpdateRequest,
+    AccountAutoPreserveUpdateResponse,
     AccountDeleteResponse,
     AccountImportResponse,
     AccountLimitWarmupUpdateRequest,
@@ -549,6 +551,19 @@ async def update_account_routing_policy(
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountRoutingPolicyUpdateResponse(account_id=account_id, routing_policy=payload.routing_policy)
+
+
+@router.put("/{account_id}/auto-preserve", response_model=AccountAutoPreserveUpdateResponse)
+async def update_account_auto_preserve(
+    account_id: str,
+    payload: AccountAutoPreserveUpdateRequest,
+    _write_access=Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> AccountAutoPreserveUpdateResponse:
+    success = await context.service.set_auto_preserve_enabled(account_id, payload.enabled)
+    if not success:
+        raise DashboardNotFoundError("Account not found", code="account_not_found")
+    return AccountAutoPreserveUpdateResponse(account_id=account_id, enabled=payload.enabled)
 
 
 @router.delete("/{account_id}", response_model=AccountDeleteResponse)

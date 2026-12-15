@@ -194,6 +194,23 @@ class AccountIdentityRelockError(RuntimeError):
     """Raised after identity membership changes across both bounded lock attempts."""
 
 
+_AUTO_PRESERVE_MARKER_CLEARED: dict[str, Any] = {
+    "auto_preserved_at": None,
+    "auto_preserve_previous_policy": None,
+    "auto_preserve_fault_count": None,
+    "auto_preserve_attempt_count": None,
+    "auto_preserve_top_codes": None,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPreserveCandidate:
+    account_id: str
+    kind: str
+    routing_policy: str
+    armed_at: datetime | None
+
+
 class AccountsRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -1023,6 +1040,11 @@ class AccountsRepository:
             return result.scalar_one_or_none() is not None
 
     async def update_routing_policy(self, account_id: str, routing_policy: str) -> bool:
+        """Operator policy change: binding over automation, so it also re-arms auto-preserve.
+
+        Any manual value clears the automatic marker and counts only faults from
+        now on, so the same 24h history cannot flip the account straight back.
+        """
         async with sqlite_writer_section():
             result = await self._session.execute(
                 update(Account)
@@ -1031,7 +1053,88 @@ class AccountsRepository:
                 # perspective: ID-based mutations must report not-found, as the
                 # synchronous delete did once the row was removed.
                 .where(Account.delete_requested_at.is_(None))
-                .values(routing_policy=routing_policy)
+                .values(routing_policy=routing_policy, auto_preserve_armed_at=utcnow(), **_AUTO_PRESERVE_MARKER_CLEARED)
+                .returning(Account.id)
+            )
+            await self._session.commit()
+            return result.scalar_one_or_none() is not None
+
+    async def update_auto_preserve_enabled(self, account_id: str, enabled: bool) -> bool:
+        """Toggle auto-preserve; either way the marker clears, turning it on arms it now."""
+        values: dict[str, Any] = dict(_AUTO_PRESERVE_MARKER_CLEARED, auto_preserve_enabled=enabled)
+        if enabled:
+            values["auto_preserve_armed_at"] = utcnow()
+        async with sqlite_writer_section():
+            result = await self._session.execute(
+                update(Account)
+                .where(Account.id == account_id)
+                .where(Account.delete_requested_at.is_(None))
+                .values(**values)
+                .returning(Account.id)
+            )
+            await self._session.commit()
+            return result.scalar_one_or_none() is not None
+
+    async def list_auto_preserve_candidates(self) -> list[AutoPreserveCandidate]:
+        """Visible accounts with auto-preserve on that are not already ``preserve``."""
+        rows = (
+            await self._session.execute(
+                select(
+                    Account.id,
+                    Account.kind,
+                    Account.routing_policy,
+                    Account.auto_preserve_armed_at,
+                )
+                .where(
+                    Account.auto_preserve_enabled.is_(True),
+                    Account.routing_policy != "preserve",
+                    Account.delete_requested_at.is_(None),
+                )
+                .order_by(Account.id)
+            )
+        ).all()
+        return [
+            AutoPreserveCandidate(
+                account_id=str(row.id),
+                kind=str(row.kind),
+                routing_policy=str(row.routing_policy),
+                armed_at=row.auto_preserve_armed_at,
+            )
+            for row in rows
+        ]
+
+    async def mark_auto_preserved(
+        self,
+        candidate: AutoPreserveCandidate,
+        *,
+        preserved_at: datetime,
+        fault_count: int,
+        attempt_count: int,
+        top_codes: str | None,
+    ) -> bool:
+        """Switch to ``preserve`` only if nothing changed since the candidate was read.
+
+        Compare-and-set on the policy, the arming time and the flag: an operator
+        change (or toggle) between evaluation and write wins and the job skips.
+        """
+        async with sqlite_writer_section():
+            result = await self._session.execute(
+                update(Account)
+                .where(
+                    Account.id == candidate.account_id,
+                    Account.delete_requested_at.is_(None),
+                    Account.auto_preserve_enabled.is_(True),
+                    Account.routing_policy == candidate.routing_policy,
+                    Account.auto_preserve_armed_at.is_not_distinct_from(candidate.armed_at),
+                )
+                .values(
+                    routing_policy="preserve",
+                    auto_preserved_at=preserved_at,
+                    auto_preserve_previous_policy=candidate.routing_policy,
+                    auto_preserve_fault_count=fault_count,
+                    auto_preserve_attempt_count=attempt_count,
+                    auto_preserve_top_codes=top_codes,
+                )
                 .returning(Account.id)
             )
             await self._session.commit()

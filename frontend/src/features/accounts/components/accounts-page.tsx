@@ -84,6 +84,7 @@ export function AccountsPage() {
     updateMutation,
     deleteMutation,
     routingPolicyMutation,
+    autoPreserveMutation,
     exportAuthMutation,
     redeemAllResetCreditsMutation,
   } = useAccounts();
@@ -172,6 +173,7 @@ export function AccountsPage() {
     limitWarmupMutation.isPending ||
     deleteMutation.isPending ||
     routingPolicyMutation.isPending ||
+    autoPreserveMutation.isPending ||
     exportAuthMutation.isPending ||
     updateMutation.isPending ||
     accountBindingMutation.isPending ||
@@ -189,6 +191,7 @@ export function AccountsPage() {
     getErrorMessageOrNull(limitWarmupMutation.error) ||
     getErrorMessageOrNull(deleteMutation.error) ||
     getErrorMessageOrNull(routingPolicyMutation.error) ||
+    getErrorMessageOrNull(autoPreserveMutation.error) ||
     getErrorMessageOrNull(exportAuthMutation.error) ||
     getErrorMessageOrNull(updateMutation.error) ||
     getErrorMessageOrNull(settingsQuery.error) ||
@@ -335,6 +338,9 @@ export function AccountsPage() {
                 accountId,
                 routingPolicy,
               })
+            }
+            onAutoPreserveChange={(accountId, enabled) =>
+              void autoPreserveMutation.mutateAsync({ accountId, enabled })
             }
             onSecurityWorkAuthorizedChange={(accountId, enabled) =>
               void updateMutation.mutateAsync({

@@ -21,6 +21,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import {
+  AutoPreserveNotice,
+  AutoPreserveToggle,
+} from "@/features/accounts/components/account-auto-preserve";
 import { usePermission } from "@/features/auth/hooks/use-auth";
 import type {
   AccountRoutingPolicy,
@@ -46,6 +50,7 @@ export type AccountActionsProps = {
     accountId: string,
     routingPolicy: AccountRoutingPolicy,
   ) => void;
+  onAutoPreserveChange?: (accountId: string, enabled: boolean) => void;
 };
 
 export function AccountActions({
@@ -63,6 +68,7 @@ export function AccountActions({
   onSecurityWorkAuthorizedChange,
   onLimitWarmupChange,
   onRoutingPolicyChange,
+  onAutoPreserveChange,
 }: AccountActionsProps) {
   const { t } = useTranslation();
   // Credential export is its own permission (`accounts:export`), not part of account writes.
@@ -90,35 +96,47 @@ export function AccountActions({
 
   return (
     <div className="space-y-3 border-t pt-4">
-      {!showOperatorRecoveryAction ? (
-        <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
-          <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
-            <Route className="h-4 w-4 text-muted-foreground" />
-            {t("accounts.actions.routingPolicy")}
-          </div>
-          <Select
-            value={account.routingPolicy ?? "normal"}
-            onValueChange={(value) =>
-              onRoutingPolicyChange(
-                account.accountId,
-                value as AccountRoutingPolicy,
-              )
-            }
-            disabled={busy || readOnly}
-          >
-            <SelectTrigger
-              aria-label={t("accounts.actions.routingPolicy")}
-              size="sm"
-              className="h-8 w-full min-w-0 text-xs sm:min-w-32 sm:flex-1"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="burn_first">{t("common.routingPolicies.burnFirst")}</SelectItem>
-              <SelectItem value="normal">{t("common.routingPolicies.normal")}</SelectItem>
-              <SelectItem value="preserve">{t("common.routingPolicies.preserve")}</SelectItem>
-            </SelectContent>
-          </Select>
+      {!showOperatorRecoveryAction || onAutoPreserveChange ? (
+        <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+          {!showOperatorRecoveryAction ? (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+              <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
+                <Route className="h-4 w-4 text-muted-foreground" />
+                {t("accounts.actions.routingPolicy")}
+              </div>
+              <Select
+                value={account.routingPolicy ?? "normal"}
+                onValueChange={(value) =>
+                  onRoutingPolicyChange(
+                    account.accountId,
+                    value as AccountRoutingPolicy,
+                  )
+                }
+                disabled={busy || readOnly}
+              >
+                <SelectTrigger
+                  aria-label={t("accounts.actions.routingPolicy")}
+                  size="sm"
+                  className="h-8 w-full min-w-0 text-xs sm:min-w-32 sm:flex-1"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="burn_first">{t("common.routingPolicies.burnFirst")}</SelectItem>
+                  <SelectItem value="normal">{t("common.routingPolicies.normal")}</SelectItem>
+                  <SelectItem value="preserve">{t("common.routingPolicies.preserve")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          <AutoPreserveNotice account={account} />
+          {onAutoPreserveChange ? (
+            <AutoPreserveToggle
+              account={account}
+              disabled={busy || readOnly}
+              onChange={onAutoPreserveChange}
+            />
+          ) : null}
         </div>
       ) : null}
 

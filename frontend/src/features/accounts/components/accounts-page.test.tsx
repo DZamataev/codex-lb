@@ -95,6 +95,7 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     subscriptionInfoMutation: idleMutation(),
     limitWarmupMutation: idleMutation(),
     routingPolicyMutation: idleMutation(),
+    autoPreserveMutation: idleMutation(),
     updateMutation: idleMutation(),
     redeemAllResetCreditsMutation: idleMutation(),
   } as unknown as ReturnType<typeof useAccounts>);
@@ -306,6 +307,7 @@ describe("AccountsPage", () => {
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
 
@@ -349,6 +351,7 @@ describe("AccountsPage", () => {
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
 
@@ -396,6 +399,7 @@ describe("AccountsPage", () => {
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
 
@@ -454,6 +458,7 @@ describe("AccountsPage", () => {
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
 
@@ -521,6 +526,7 @@ describe("AccountsPage", () => {
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
+      autoPreserveMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
 

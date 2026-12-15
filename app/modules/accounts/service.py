@@ -853,6 +853,10 @@ class AccountsService:
             get_account_selection_cache().invalidate()
         return result
 
+    async def set_auto_preserve_enabled(self, account_id: str, enabled: bool) -> bool:
+        # The flag and its marker do not take part in selection: no cache invalidation.
+        return await self._repo.update_auto_preserve_enabled(account_id, enabled)
+
     async def delete_account(self, account_id: str, *, delete_history: bool = False) -> bool:
         # Fast path: stamp the pending-deletion marker (terminal status, hidden
         # from listings, sticky/bridge cleanup) and return in milliseconds; the
@@ -912,6 +916,9 @@ class AccountsService:
             alias=alias,
             plan_type=CODEX_LB_PLAN_TYPE,
             routing_policy=routing_policy,
+            # Members default to automatic preserve on their own sustained faults.
+            auto_preserve_enabled=True,
+            auto_preserve_armed_at=utcnow(),
             access_token_encrypted=self._encryptor.encrypt(api_key),
             refresh_token_encrypted=self._encryptor.encrypt(""),
             id_token_encrypted=self._encryptor.encrypt(""),

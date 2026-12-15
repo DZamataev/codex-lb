@@ -22,6 +22,7 @@ from app.modules.accounts.codex_lb_member import (
 from app.modules.accounts.schemas import (
     AccountAdditionalQuota,
     AccountAuthStatus,
+    AccountAutoPreserveStatus,
     AccountLimitWarmupStatus,
     AccountMemberHold,
     AccountRequestUsage,
@@ -362,6 +363,22 @@ def _account_to_summary(
         api_key_configured=is_member and bool(_decrypt_token(encryptor, account.access_token_encrypted)),
         member_hold=_member_hold_summary(account, now_epoch) if is_member else None,
         member_usage_stale_since=_member_usage_stale_since(usage_refreshed_at, now_epoch) if is_member else None,
+        auto_preserve_enabled=bool(account.auto_preserve_enabled),
+        auto_preserve=_auto_preserve_status(account),
+    )
+
+
+def _auto_preserve_status(account: Account) -> AccountAutoPreserveStatus | None:
+    # The marker only means something while the job's ``preserve`` still stands;
+    # every operator write clears it, so this is a consistency guard.
+    if account.auto_preserved_at is None or account.routing_policy != "preserve":
+        return None
+    return AccountAutoPreserveStatus(
+        preserved_at=account.auto_preserved_at,
+        previous_policy=_normalize_account_routing_policy(account.auto_preserve_previous_policy),
+        fault_count=account.auto_preserve_fault_count or 0,
+        attempt_count=account.auto_preserve_attempt_count or 0,
+        top_codes=[code for code in (account.auto_preserve_top_codes or "").split(",") if code],
     )
 
 

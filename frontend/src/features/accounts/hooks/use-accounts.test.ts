@@ -76,6 +76,12 @@ describe("useAccounts", () => {
     });
     expect(routingPolicyResult.routingPolicy).toBe("preserve");
 
+    const autoPreserveResult = await result.current.autoPreserveMutation.mutateAsync({
+      accountId: firstAccountId as string,
+      enabled: true,
+    });
+    expect(autoPreserveResult).toEqual({ accountId: firstAccountId, enabled: true });
+
     const imported = await result.current.importMutation.mutateAsync(
       new File(["{}"], "auth.json", { type: "application/json" }),
     );

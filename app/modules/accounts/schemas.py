@@ -87,6 +87,16 @@ class AccountMemberHold(DashboardModel):
     awaiting_check: bool = False
 
 
+class AccountAutoPreserveStatus(DashboardModel):
+    """Marker of the last automatic switch to ``preserve``; cleared by any operator change."""
+
+    preserved_at: datetime
+    previous_policy: str
+    fault_count: int
+    attempt_count: int
+    top_codes: list[str] = Field(default_factory=list)
+
+
 class AccountSummary(DashboardModel):
     subscription_expires_on: date | None = None
     seller_url: str | None = None
@@ -145,6 +155,8 @@ class AccountSummary(DashboardModel):
     api_key_configured: bool = False
     member_hold: AccountMemberHold | None = None
     member_usage_stale_since: datetime | None = None
+    auto_preserve_enabled: bool = False
+    auto_preserve: AccountAutoPreserveStatus | None = None
 
 
 class AccountsResponse(DashboardModel):
@@ -211,6 +223,15 @@ class AccountRoutingPolicyUpdateRequest(DashboardModel):
 class AccountRoutingPolicyUpdateResponse(DashboardModel):
     account_id: str
     routing_policy: str
+
+
+class AccountAutoPreserveUpdateRequest(DashboardModel):
+    enabled: bool
+
+
+class AccountAutoPreserveUpdateResponse(DashboardModel):
+    account_id: str
+    enabled: bool
 
 
 class AccountDeleteResponse(DashboardModel):

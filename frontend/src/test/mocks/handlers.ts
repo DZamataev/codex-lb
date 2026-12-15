@@ -1110,6 +1110,30 @@ export const handlers = [
   ),
 
   http.put(
+    "/api/accounts/:accountId/auto-preserve",
+    async ({ params, request }) => {
+      const accountId = String(params.accountId);
+      const account = findAccount(accountId);
+      if (!account) {
+        return HttpResponse.json(
+          {
+            error: { code: "account_not_found", message: "Account not found" },
+          },
+          { status: 404 },
+        );
+      }
+      const body = await request.json().catch(() => ({}));
+      const enabled =
+        typeof body === "object" && body !== null && "enabled" in body
+          ? Boolean((body as { enabled?: unknown }).enabled)
+          : false;
+      account.autoPreserveEnabled = enabled;
+      account.autoPreserve = null;
+      return HttpResponse.json({ accountId, enabled });
+    },
+  ),
+
+  http.put(
     "/api/accounts/:accountId/routing-policy",
     async ({ params, request }) => {
       const accountId = String(params.accountId);
@@ -1138,6 +1162,7 @@ export const handlers = [
         );
       }
       account.routingPolicy = payload.routingPolicy;
+      account.autoPreserve = null;
       return HttpResponse.json({
         accountId,
         routingPolicy: account.routingPolicy,

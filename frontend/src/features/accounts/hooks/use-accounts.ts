@@ -19,6 +19,7 @@ import {
   setAccountAlias,
   setAccountSubscriptionInfo,
   updateAccount,
+  updateAccountAutoPreserve,
   updateAccountLimitWarmup,
   updateAccountRoutingPolicy,
 } from "@/features/accounts/api";
@@ -219,6 +220,18 @@ export function useAccountMutations() {
     },
   });
 
+  const autoPreserveMutation = useMutation({
+    mutationFn: ({ accountId, enabled }: { accountId: string; enabled: boolean }) =>
+      updateAccountAutoPreserve(accountId, enabled),
+    onSuccess: (data) => {
+      toast.success(data.enabled ? t("accounts.toasts.autoPreserveEnabled") : t("accounts.toasts.autoPreserveDisabled"));
+      void invalidateAccountRelatedQueries(queryClient);
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || t("accounts.toasts.autoPreserveUpdateFailed"));
+    },
+  });
+
   const exportAuthMutation = useMutation({
     mutationFn: exportAccountAuth,
     onSuccess: () => {
@@ -332,6 +345,7 @@ export function useAccountMutations() {
     exportAuthMutation,
     limitWarmupMutation,
     routingPolicyMutation,
+    autoPreserveMutation,
     updateMutation,
     resetCreditConsumeMutation,
     redeemAllResetCreditsMutation,

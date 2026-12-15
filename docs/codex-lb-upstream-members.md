@@ -55,6 +55,21 @@ A member is never deactivated. Instead it is put on a temporary **hold**, shown 
 **Awaiting check** means the hold time has passed and the member waits for its next usage check. A held member is
 never selected, and **Test account** on it answers `member_on_hold`.
 
+## Auto-preserve on errors
+
+Members start with **Auto-preserve on errors** switched on (ChatGPT accounts can opt in from the same
+toggle in account detail). Once a minute codex-lb checks each such account that is not already on
+**Preserve**: if, within the last 24 hours, it failed at least 20 attempts with its own faults
+(auth rejections, overload, server errors, broken streams) and those faults are at least 10% of its
+attempts, its routing policy is switched to **Preserve**. Rate limits, quota, member capacity,
+continuity and policy errors are not faults, and cancelled requests are not attempts.
+
+Account detail then shows **Auto-preserved …** with the counts, the most frequent error code and the
+previous policy, and the list badge reads **Preserve · auto**. codex-lb never switches it back: pick a
+routing policy yourself when the account is healthy again. Any manual routing-policy change (and
+switching the toggle on) restarts the count, so only errors after that moment are considered. Contract:
+[account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/changes/add-account-auto-preserve/specs/account-routing/spec.md).
+
 ## Not available for members
 
 Auth export, wake-up probes, reset credits, subscription info, limit warm-up and ChatGPT re-authentication answer
