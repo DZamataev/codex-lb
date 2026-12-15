@@ -9,6 +9,8 @@ from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.usage.types import UsageWindowRow
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import UsageHistory
+from app.modules.accounts.codex_lb_member import is_codex_lb, pool_quota_accounts
+from app.modules.accounts.codex_lb_usage import without_unknown_member_windows
 from app.modules.accounts.mappers import build_account_summaries
 from app.modules.accounts.usage_time_rollup_read import LabeledWindow
 from app.modules.dashboard.builders import (
@@ -107,6 +109,10 @@ class DashboardService:
         secondary_usage = await self._repo.latest_usage_by_account("secondary")
         monthly_usage = await self._repo.latest_usage_by_account("monthly")
         limit_warmups_by_account = await self._repo.latest_limit_warmups_by_account(account_ids)
+        # A member window its last poll omitted is unknown on its card, not a 0 % sample.
+        member_ids = {account.id for account in accounts if is_codex_lb(account)}
+        primary_usage = without_unknown_member_windows(primary_usage, member_ids)
+        secondary_usage = without_unknown_member_windows(secondary_usage, member_ids)
 
         account_summaries = sorted(
             build_account_summaries(
@@ -123,6 +129,11 @@ class DashboardService:
             reverse=True,
         )
 
+        # Pool totals are ChatGPT-only (operator Q1); a member's quota shows on its own card only.
+        accounts = pool_quota_accounts(accounts)
+        pool_ids = {account.id for account in accounts}
+        primary_usage = _only(primary_usage, pool_ids)
+        secondary_usage = _only(secondary_usage, pool_ids)
         primary_rows_raw = _rows_from_latest(primary_usage)
         secondary_rows_raw = _rows_from_latest(secondary_usage)
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
@@ -213,7 +224,7 @@ class DashboardService:
             )
             weekly_credit_pace = build_weekly_credit_pace(
                 accounts=accounts,
-                account_summaries=account_summaries,
+                account_summaries=[summary for summary in account_summaries if summary.account_id in pool_ids],
                 secondary_history=secondary_history,
                 now=now,
                 usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
@@ -238,10 +249,11 @@ class DashboardService:
 
     async def get_projections(self) -> DashboardProjectionsResponse:
         now = utcnow()
-        accounts = await self._repo.list_accounts()
-        primary_usage = await self._repo.latest_usage_by_account("primary")
-        secondary_usage = await self._repo.latest_usage_by_account("secondary")
-        monthly_usage = await self._repo.latest_usage_by_account("monthly")
+        accounts = pool_quota_accounts(await self._repo.list_accounts())
+        pool_ids = {account.id for account in accounts}
+        primary_usage = _only(await self._repo.latest_usage_by_account("primary"), pool_ids)
+        secondary_usage = _only(await self._repo.latest_usage_by_account("secondary"), pool_ids)
+        monthly_usage = _only(await self._repo.latest_usage_by_account("monthly"), pool_ids)
         account_summaries = build_account_summaries(
             accounts=accounts,
             primary_usage=primary_usage,
@@ -301,6 +313,10 @@ class DashboardService:
         return DashboardRequestActivityResponse(
             days=[DashboardRequestActivityDay(date=row.date, requests=row.requests) for row in rows]
         )
+
+
+def _only(usage: dict[str, UsageHistory], account_ids: set[str]) -> dict[str, UsageHistory]:
+    return {account_id: entry for account_id, entry in usage.items() if account_id in account_ids}
 
 
 async def _attach_top_api_keys(

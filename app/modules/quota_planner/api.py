@@ -16,6 +16,7 @@ from app.core.config.settings_cache import get_settings_cache
 from app.core.exceptions import DashboardBadRequestError
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.dependencies import QuotaPlannerContext, get_quota_planner_context
+from app.modules.accounts.codex_lb_member import pool_quota_accounts
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.load_balancer import _build_states, effective_routing_tunables
@@ -231,7 +232,8 @@ async def get_quota_planner_forecast(
     settings = await context.repository.get_settings()
     demand_slots = await context.repository.aggregate_demand_slot_units()
     forecast = build_demand_forecast(settings=settings, slot_units=demand_slots, horizon_hours=horizon_hours)
-    accounts = await AccountsRepository(context.session).list_accounts()
+    # The forecast simulates ChatGPT windows only: a codex-lb member has none.
+    accounts = pool_quota_accounts(await AccountsRepository(context.session).list_accounts())
     usage_repo = UsageRepository(context.session)
     latest_primary = await usage_repo.latest_by_account()
     latest_secondary = await usage_repo.latest_by_account(window="secondary")

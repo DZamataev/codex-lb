@@ -13,6 +13,10 @@ export type AccountTokenInfoProps = {
 
 export function AccountTokenInfo({ account }: AccountTokenInfoProps) {
   const { t } = useTranslation();
+  // A codex-lb member stores an API key, not OAuth tokens.
+  if (account.kind === "codex_lb") {
+    return null;
+  }
   return (
     <div className="space-y-3 rounded-lg border bg-muted/30 p-4">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("accounts.tokenInfo.title")}</h3>

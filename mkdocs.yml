@@ -70,6 +70,7 @@ nav:
   - API Keys: api-keys.md
   - Routing: routing.md
   - Routing Operations: routing-operations.md
+  - codex-lb Upstream Members: codex-lb-upstream-members.md
   - Database: database.md
   - Deployment:
       - Docker: deployment/docker.md

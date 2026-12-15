@@ -82,6 +82,13 @@ export const AccountSubscriptionInfoResponseSchema = z.object({
   sellerUrl: z.string().nullable(),
 });
 
+const AccountMemberHoldSchema = z.object({
+  reason: z.enum(["auth", "no_capacity", "key_limit"]),
+  level: z.number().int().nonnegative(),
+  until: z.iso.datetime({ offset: true }).nullable().optional(),
+  awaitingCheck: z.boolean().default(false),
+});
+
 export const AccountSummarySchema = z.object({
   subscriptionExpiresOn: z.iso.date().nullable().optional(),
   sellerUrl: z.string().nullable().optional(),
@@ -121,6 +128,11 @@ export const AccountSummarySchema = z.object({
   isEmailDuplicate: z.boolean().optional(),
   availableResetCredits: z.number().nullable().optional(),
   resetCreditNearestExpiresAt: z.iso.datetime({ offset: true }).nullable().optional(),
+  kind: z.enum(["chatgpt", "codex_lb"]).optional(),
+  upstreamBaseUrl: z.string().nullable().optional(),
+  apiKeyConfigured: z.boolean().optional(),
+  memberHold: AccountMemberHoldSchema.nullable().optional(),
+  memberUsageStaleSince: z.iso.datetime({ offset: true }).nullable().optional(),
 });
 
 const RateLimitResetCreditItemSchema = z.object({
@@ -301,6 +313,26 @@ export const AccountRoutingPolicyUpdateResponseSchema = z.object({
   routingPolicy: AccountRoutingPolicySchema,
 });
 
+export const CodexLbMemberCreateRequestSchema = z.object({
+  alias: z.string().trim().min(1).max(255),
+  baseUrl: z.string().trim().min(1).max(2048),
+  apiKey: z.string().trim().min(1).max(4096),
+  routingPolicy: AccountRoutingPolicySchema.default("preserve"),
+});
+
+export const CodexLbMemberUpdateRequestSchema = z.object({
+  alias: z.string().trim().min(1).max(255).optional(),
+  apiKey: z.string().trim().min(1).max(4096).optional(),
+});
+
+export const CodexLbMemberResponseSchema = z.object({
+  accountId: z.string(),
+  alias: z.string(),
+  upstreamBaseUrl: z.string(),
+  routingPolicy: AccountRoutingPolicySchema,
+  apiKeyConfigured: z.boolean(),
+});
+
 export const AccountUpdateRequestSchema = z.object({
   securityWorkAuthorized: z.boolean().optional(),
 });
@@ -381,6 +413,9 @@ export type ConsumeRateLimitResetCreditResponse = z.infer<
   typeof ConsumeRateLimitResetCreditResponseSchema
 >;
 export type AccountRoutingPolicy = z.infer<typeof AccountRoutingPolicySchema>;
+export type AccountMemberHold = z.infer<typeof AccountMemberHoldSchema>;
+export type CodexLbMemberCreateRequest = z.input<typeof CodexLbMemberCreateRequestSchema>;
+export type CodexLbMemberUpdateRequest = z.infer<typeof CodexLbMemberUpdateRequestSchema>;
 export type AccountAliasResponse = z.infer<typeof AccountAliasResponseSchema>;
 export type AccountLimitWarmupStatus = z.infer<
   typeof AccountLimitWarmupStatusSchema

@@ -271,4 +271,15 @@ describe("AccountProxyBinding", () => {
 
     expect(screen.getByRole("button", { name: "Test pool" })).toBeDisabled();
   });
+  it("renders nothing for a codex-lb member", () => {
+    const { container } = render(
+      <AccountProxyBinding
+        account={createAccountSummary({ kind: "codex_lb" })}
+        admin={createUpstreamProxyAdmin()}
+        busy={false}
+        onSave={vi.fn()}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
 });

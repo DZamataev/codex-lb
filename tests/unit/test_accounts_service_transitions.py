@@ -93,6 +93,7 @@ async def test_get_usage_reset_credits_validates_workspace_and_generation(
 
     account = SimpleNamespace(
         id="acc_ws_check",
+        kind="chatgpt",
         status=AccountStatus.ACTIVE,
         chatgpt_account_id="ws-a",
         workspace_id="ws-a",
@@ -148,6 +149,7 @@ async def test_get_usage_reset_credits_validates_workspace_and_generation(
     # 4. Legacy account without workspace_id skips seeding if another account owns the slot.
     legacy_account = SimpleNamespace(
         id="acc_legacy",
+        kind="chatgpt",
         email="legacy@example.com",
         status=AccountStatus.ACTIVE,
         chatgpt_account_id="cgpt-1",

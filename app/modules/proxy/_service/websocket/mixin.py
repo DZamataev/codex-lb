@@ -108,6 +108,7 @@ from app.db.models import (
     AccountStatus,  # noqa: F401
     StickySessionKind,
 )
+from app.modules.accounts.codex_lb_member import member_backend_base_url
 from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyInvalidError,
@@ -352,6 +353,7 @@ from app.modules.proxy._service.support import (
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
     _clear_websocket_request_error_overrides,
+    _DeferredKeyedStreamHealthPenalty,
     _DownstreamWebSocketActivity,
     _finalize_ttft_reasoning_deltas,
     _PreparedWebSocketRequest,
@@ -497,6 +499,13 @@ from app.modules.proxy.capability_routing import (
     parse_routing_intent,
     reject_capability_signal_outside_response_create,
     strip_capability_metadata,
+)
+from app.modules.proxy.codex_lb_errors import (
+    inspect_member_websocket_frame,
+    is_member_account,
+    is_member_failover_error,
+    member_failure_of,
+    member_health_error,
 )
 from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.durable_bridge_coordinator import (
@@ -2538,6 +2547,51 @@ class _WebSocketMixin:
                                 if key.lower() != "x-codex-turn-state"
                             }
 
+                if (
+                    request_state is not None
+                    and upstream is not None
+                    and account is not None
+                    and is_member_account(account)
+                    and (not request_state.codex_lb_members_allowed or is_account_routing_unavailable(account.id))
+                    and request_state.replay_required_account_id != account.id
+                    and (
+                        request_state.previous_response_id is None or request_state.proxy_injected_previous_response_id
+                    )
+                ):
+                    # A reused member socket must not take a turn a member may not serve (file input) or
+                    # while the member is held. A movable turn reconnects through selection; a turn bound
+                    # to this member fails closed at the dispatch check below.
+                    async with pending_lock:
+                        member_switch_blocked = any(pending is not request_state for pending in pending_requests)
+                        if member_switch_blocked and request_state in pending_requests:
+                            pending_requests.remove(request_state)
+                    if member_switch_blocked:
+                        await _reject_websocket_owner_switch_blocked(
+                            proxy,
+                            websocket,
+                            client_send_lock=client_send_lock,
+                            request_state=request_state,
+                            account=account,
+                            api_key=request_state.api_key or api_key,
+                            response_create_gate=response_create_gate,
+                            downstream_activity=downstream_activity,
+                            error_code="stream_incomplete",
+                            error_message=(
+                                "This turn cannot use the current upstream while another response is still "
+                                "streaming; retry after the terminal frame."
+                            ),
+                        )
+                        request_state = None
+                        text_data = None
+                        payload = None
+                        continue
+                    await retire_current_upstream()
+                    upstream_turn_state = None
+                    if synthesized_turn_state is not None:
+                        filtered_headers = {
+                            key: value for key, value in filtered_headers.items() if key.lower() != "x-codex-turn-state"
+                        }
+
                 weekly_reselection = False
                 if request_state is not None and upstream is not None and account is not None:
                     ownership_selection = None
@@ -2572,6 +2626,7 @@ class _WebSocketMixin:
                                 ),
                                 require_security_work_authorized=request_state.require_security_work_authorized,
                                 fallback_on_preferred_account_unavailable=False,
+                                allow_codex_lb_members=request_state.codex_lb_members_allowed,
                             )
                     except (Exception, asyncio.CancelledError):
                         if not request_state_registered:
@@ -3035,7 +3090,10 @@ class _WebSocketMixin:
                         if request_state is not None and payload is not None and _is_websocket_response_create(payload):
                             # Admission can wait while the socket account is paused.
                             # Reject this unsent frame without interrupting other responses.
-                            if account is not None and is_account_routing_unavailable(account.id):
+                            if account is not None and (
+                                is_account_routing_unavailable(account.id)
+                                or (is_member_account(account) and not request_state.codex_lb_members_allowed)
+                            ):
                                 unavailable_account_rejection = True
                                 raise ProxyResponseError(
                                     503,
@@ -3849,6 +3907,7 @@ class _WebSocketMixin:
             preferred_account_id=account.id,
             require_security_work_authorized=request_state.require_security_work_authorized,
             fallback_on_preferred_account_unavailable=False,
+            allow_codex_lb_members=request_state.codex_lb_members_allowed,
         )
         await proxy._load_balancer.release_account_lease(selection.lease)
         selected_account = selection.account
@@ -4157,7 +4216,7 @@ class _WebSocketMixin:
                     # is still websocket-transport evidence, so arm the
                     # handshake-denial marker even though the failover
                     # decision is skipped.
-                    if (
+                    if not is_member_account(account) and (
                         websocket_connect_transport_failure_code(
                             exc,
                             confirmed_pre_dispatch=confirmed_pre_dispatch,
@@ -4299,6 +4358,7 @@ class _WebSocketMixin:
                         request_state.request_usage_budget
                     ),
                     fallback_on_preferred_account_unavailable=not require_preferred_account,
+                    allow_codex_lb_members=request_state.codex_lb_members_allowed,
                 )
             except ProxyResponseError as exc:
                 if _facade()._is_proxy_budget_exhausted_error(exc):
@@ -4968,7 +5028,8 @@ class _WebSocketMixin:
             exc,
             confirmed_pre_dispatch=confirmed_pre_dispatch,
         )
-        if transport_failure_code is not None:
+        # A member's handshake failure says nothing about the ChatGPT websocket upstream.
+        if transport_failure_code is not None and not is_member_account(account):
             # A server-level failure of the websocket open itself is transport
             # evidence, not account evidence. Codex clients only activate
             # their HTTP transport fallback on a handshake-level HTTP 426, so
@@ -4995,13 +5056,29 @@ class _WebSocketMixin:
             # single-error health write is skipped here. Hard account
             # ownership fails closed on the original sanitized failure.
             failure_class = "retryable_transient"
+        elif (
+            is_member_account(account)
+            and is_member_failover_error(exc)
+            and request_state.api_key_reservation is not None
+        ):
+            # Keyed: the member's hold waits for reservation settlement (drained with the request's
+            # other deferred health); the refusal itself already moves the request on.
+            error = _parse_openai_error(exc.payload)
+            request_state.deferred_keyed_stream_health.append(
+                _DeferredKeyedStreamHealthPenalty(
+                    account=account,
+                    error=member_health_error(_upstream_error_from_openai(error), member_failure_of(exc), account),
+                    code=_normalize_error_code(error.code if error else None, error.type if error else None),
+                )
+            )
+            failure_class = "retryable_transient"
         else:
             classified = await proxy._handle_websocket_connect_error(account, exc)
             failure_class = classified["failure_class"] if isinstance(classified, dict) else "non_retryable"
         candidates_remaining = max_attempts - attempt
         if confirmed_pre_dispatch:
             action = "surface" if require_preferred_account or candidates_remaining <= 0 else "failover_next"
-        elif exc.status_code == 401 and candidates_remaining > 0:
+        elif exc.status_code == 401 and candidates_remaining > 0 and not is_member_account(account):
             action = "failover_next"
         elif deterministic_failover_enabled:
             action = failover_decision(
@@ -5090,8 +5167,9 @@ class _WebSocketMixin:
                     # provenance gate matters: this loop also runs route
                     # resolution, whose ``upstream_proxy_unavailable``
                     # failures are pre-dispatch route evidence and must not
-                    # deny handshakes with 426.
-                    if (
+                    # deny handshakes with 426. A member's socket is not the
+                    # ChatGPT upstream's, so it never arms the marker.
+                    if not is_member_account(account) and (
                         websocket_connect_transport_failure_code(
                             exc,
                             confirmed_pre_dispatch=is_confirmed_pre_dispatch_transport_error(exc),
@@ -5136,6 +5214,7 @@ class _WebSocketMixin:
             wire_profile=CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE,
         )
         account_id = _header_account_id(account.chatgpt_account_id)
+        member = is_member_account(account)
         connect_lease = await proxy._get_work_admission().acquire_websocket_connect()
         try:
             try:
@@ -5151,7 +5230,7 @@ class _WebSocketMixin:
                         error_type="server_error",
                     ),
                 ) from exc
-            if connect_progress is not None and route is None:
+            if connect_progress is not None and route is None and not member:
                 connect_progress.direct_upstream_connect_started = True
             upstream = await _facade()._call_with_supported_optional_kwargs(
                 _facade().connect_responses_websocket,
@@ -5169,11 +5248,19 @@ class _WebSocketMixin:
                         if request_state is not None and request_state.model is not None
                         else None
                     ),
+                    **(
+                        {
+                            "base_url": member_backend_base_url(account),
+                            "codex_lb_member": True,
+                        }
+                        if member
+                        else {}
+                    ),
                 },
             )
             if request_state is not None:
                 _record_websocket_route_metadata(request_state, upstream=upstream, route=route)
-            if route is None:
+            if route is None and not member:
                 # Symmetric with arming: a routed success proves only that one
                 # account's proxy endpoint is healthy, so it must not clear a
                 # denial state that direct-upstream evidence armed. Because a
@@ -5430,7 +5517,7 @@ class _WebSocketMixin:
         error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
         return await proxy._handle_stream_error(
             account,
-            _upstream_error_from_openai(error),
+            member_health_error(_upstream_error_from_openai(error), member_failure_of(exc), account),
             error_code,
             http_status=exc.status_code,
         )
@@ -5805,6 +5892,18 @@ class _WebSocketMixin:
         # passes it per frame; the fallback only serves direct callers (tests).
         if clock is None:
             clock = clock_for(proxy)
+        member_upstream_error_code = None
+        member_failure = None
+        if is_member_account(account):
+            member_frame = inspect_member_websocket_frame(text)
+            if member_frame.text is None:
+                upstream_control.suppress_downstream_event = True
+                return text
+            if member_frame.failure is not None:
+                member_failure = replace(member_frame.failure, hold_generation=account.upstream_key_generation)
+                member_upstream_error_code = member_frame.failure.raw_code
+            if member_frame.text != text:
+                text, parsed_frame = member_frame.text, None
         if parsed_frame is None:
             parsed_frame = _parse_upstream_websocket_text_frame(text)
         payload = parsed_frame.payload
@@ -6144,6 +6243,10 @@ class _WebSocketMixin:
             request_state = grouped_previous_response_request_states[0]
 
         _record_response_event(request_state, event_type, now=clock.monotonic())
+        if member_failure is not None and request_state is not None:
+            request_state.member_failure = member_failure
+            if member_upstream_error_code is not None:
+                request_state.upstream_error_code_override = member_upstream_error_code
 
         if request_state is None:
             if is_previous_response_not_found_matching_event:
@@ -6558,6 +6661,9 @@ class _WebSocketMixin:
     ) -> bool:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
+        if is_member_account(account):
+            # A member's credential failure is a hold, never a ChatGPT refresh or a permanent mark.
+            return False
         bound_to_current_account = request_state.replay_required_account_id == account.id
         requires_reauth = _websocket_auth_failure_requires_reauth(error_message)
         if bound_to_current_account and (
@@ -6859,6 +6965,7 @@ class _WebSocketMixin:
             error_code=error_code,
             error_message=error_message,
             error=error_payload,
+            member_failure=request_state.member_failure,
         )
         completed_empty_prewarm = (
             event_type == "response.completed"

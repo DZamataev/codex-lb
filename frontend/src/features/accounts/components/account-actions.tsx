@@ -67,6 +67,8 @@ export function AccountActions({
   const { t } = useTranslation();
   // Credential export is its own permission (`accounts:export`), not part of account writes.
   const canExport = usePermission("accounts:export");
+  // A codex-lb member has no ChatGPT login: re-auth, warm-up, export and reset credits do not apply.
+  const isMember = account.kind === "codex_lb";
   const showOperatorRecoveryAction =
     account.status === "reauth_required" || account.status === "deactivated";
   // A deactivated account can be returned to active directly: the reactivate
@@ -165,7 +167,7 @@ export function AccountActions({
           </Button>
         )}
 
-        {showOperatorRecoveryAction ? (
+        {showOperatorRecoveryAction && !isMember ? (
           <Button
             type="button"
             size="sm"
@@ -191,21 +193,23 @@ export function AccountActions({
           {t("accounts.test.title", { defaultValue: "Test account" })}
         </Button>
 
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="h-8 gap-1.5 text-xs"
-          onClick={() =>
-            onLimitWarmupChange(account.accountId, !account.limitWarmupEnabled)
-          }
-          disabled={busy || readOnly}
-        >
-          <Zap className="h-3.5 w-3.5" />
-          {account.limitWarmupEnabled ? t("accounts.actions.disableWarmup") : t("accounts.actions.enableWarmup")}
-        </Button>
+        {isMember ? null : (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() =>
+              onLimitWarmupChange(account.accountId, !account.limitWarmupEnabled)
+            }
+            disabled={busy || readOnly}
+          >
+            <Zap className="h-3.5 w-3.5" />
+            {account.limitWarmupEnabled ? t("accounts.actions.disableWarmup") : t("accounts.actions.enableWarmup")}
+          </Button>
+        )}
 
-        {canExport ? (
+        {canExport && !isMember ? (
           <Button
             type="button"
             size="sm"
@@ -219,7 +223,7 @@ export function AccountActions({
           </Button>
         ) : null}
 
-        {hasResetCredits ? (
+        {hasResetCredits && !isMember ? (
           <Button
             type="button"
             size="sm"

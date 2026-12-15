@@ -14,6 +14,7 @@ from app.core.auth.dependencies import (
 from app.core.clients.oauth import OAuthError
 from app.core.errors import dashboard_error
 from app.dependencies import OauthContext, get_oauth_context
+from app.modules.accounts.codex_lb_member import UNSUPPORTED_FOR_MEMBER_CODE
 from app.modules.oauth.schemas import (
     ManualCallbackRequest,
     ManualCallbackResponse,
@@ -42,10 +43,7 @@ async def start_oauth(
     try:
         return await context.service.start_oauth(request)
     except OAuthError as exc:
-        return JSONResponse(
-            status_code=502,
-            content=dashboard_error(exc.code, exc.message),
-        )
+        return _oauth_error_response(exc)
     except NotImplementedError:
         return JSONResponse(
             status_code=501,
@@ -89,13 +87,16 @@ async def manual_callback(
     try:
         return await context.service.manual_callback(request.callback_url, flow_id=request.flow_id)
     except OAuthError as exc:
-        return JSONResponse(
-            status_code=502,
-            content=dashboard_error(exc.code, exc.message),
-        )
+        return _oauth_error_response(exc)
     except Exception:
         logger.exception("manual_callback failed")
         return JSONResponse(
             status_code=500,
             content=dashboard_error("manual_callback_failed", "An internal error occurred."),
         )
+
+
+def _oauth_error_response(exc: OAuthError) -> JSONResponse:
+    # Targeting a codex-lb member is the caller's conflict, not an upstream OAuth failure.
+    status_code = 409 if exc.code == UNSUPPORTED_FOR_MEMBER_CODE else 502
+    return JSONResponse(status_code=status_code, content=dashboard_error(exc.code, exc.message))

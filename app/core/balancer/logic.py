@@ -174,10 +174,16 @@ class AccountState:
     # error rate. Deterministic strategies ignore it.
     selection_weight_multiplier: float = 1.0
     weekly_subscription_used: float | None = None
+    # A codex-lb upstream member on hold: a hard block no fallback re-admits.
+    member_held: bool = False
 
     @property
     def blocks_routing(self) -> bool:
-        return self.status == AccountStatus.DEACTIVATED or reauth_reason_blocks_routing(self.deactivation_reason)
+        return (
+            self.member_held
+            or self.status == AccountStatus.DEACTIVATED
+            or reauth_reason_blocks_routing(self.deactivation_reason)
+        )
 
 
 @dataclass

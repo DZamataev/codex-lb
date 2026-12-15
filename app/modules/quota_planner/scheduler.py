@@ -13,6 +13,7 @@ from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.core.utils.time import to_utc_naive
 from app.db.models import DashboardSettings
 from app.db.session import get_background_session
+from app.modules.accounts.codex_lb_member import pool_quota_accounts
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.load_balancer import _build_states, effective_routing_tunables
 from app.modules.quota_planner.logic import build_demand_forecast, plan_shadow_actions, simulate_pool
@@ -88,7 +89,8 @@ class QuotaPlannerScheduler:
             )
             accounts_repo = AccountsRepository(session)
             usage_repo = UsageRepository(session)
-            accounts = await accounts_repo.list_accounts()
+            # The planner simulates and warms ChatGPT windows only: a codex-lb member has neither.
+            accounts = pool_quota_accounts(await accounts_repo.list_accounts())
             latest_primary = await usage_repo.latest_by_account()
             latest_secondary = await usage_repo.latest_by_account(window="secondary")
             latest_monthly = await usage_repo.latest_by_account(window="monthly")

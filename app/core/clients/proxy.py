@@ -904,16 +904,24 @@ def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None
     if headers is None:
         return None
     value: object | None = None
-    getter = getattr(headers, "get", None)
-    if callable(getter):
-        value = getter("Retry-After")
+    # ``websockets.datastructures.Headers`` raises ``MultipleValuesError`` on ``items()`` / ``get()``
+    # whenever any header appears more than once (e.g. duplicate ``Set-Cookie``); ``get_all`` is safe.
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = cast(Sequence[object], get_all("Retry-After"))
+        if values:
+            value = values[0]
+    else:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            value = getter("Retry-After")
+            if value is None:
+                value = getter("retry-after")
         if value is None:
-            value = getter("retry-after")
-    if value is None:
-        for key, candidate in headers.items():
-            if str(key).lower() == "retry-after":
-                value = candidate
-                break
+            for key, candidate in headers.items():
+                if str(key).lower() == "retry-after":
+                    value = candidate
+                    break
     if not isinstance(value, str):
         return None
     normalized = value.strip()
@@ -2941,6 +2949,7 @@ async def _open_upstream_websocket(
     max_msg_size: int,
     account_id: str | None = None,
     hold_half_open_probe: bool = False,
+    allow_redirects: bool = True,
 ) -> tuple[AsyncContextManager[aiohttp.ClientWebSocketResponse], aiohttp.ClientWebSocketResponse]:
     settings = get_settings()
     circuit_breaker = _account_circuit_breaker(account_id, settings)
@@ -2992,6 +3001,7 @@ async def _open_upstream_websocket(
                 headers=request_headers,
                 timeout=timeout,
                 read_until_eof=False,
+                **({} if allow_redirects else {"allow_redirects": False}),
             )
         except Exception as exc:
             if circuit_breaker is not None:
@@ -3083,6 +3093,7 @@ async def _stream_websocket_events(
     total_timeout_seconds: float | None,
     max_event_bytes: int,
     enforce_openai_sdk_contract: bool = True,
+    member_secret: str | None = None,
 ) -> AsyncIterator[tuple[str, str | None]]:
     """Yield ``(sse_block, event_type)`` pairs.
 
@@ -3116,6 +3127,10 @@ async def _stream_websocket_events(
         if message.type not in {aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY}:
             continue
 
+        if message.type == aiohttp.WSMsgType.BINARY and member_secret is not None:
+            # A codex-lb member speaks JSON text frames only; opaque binary frames are never relayed.
+            raise aiohttp.ClientError("codex-lb upstream member sent an unexpected binary frame")
+
         if message.type == aiohttp.WSMsgType.TEXT:
             text = message.data
         else:
@@ -3130,10 +3145,21 @@ async def _stream_websocket_events(
             continue
         if not isinstance(payload, dict):
             continue
-        normalized = payload if not enforce_openai_sdk_contract else _normalize_stream_event_payload(payload)
-        raw_event_type = normalized.get("type")
-        event_type = raw_event_type if isinstance(raw_event_type, str) else None
-        yield _format_normalized_stream_event(payload, normalized), event_type
+        if member_secret is not None:
+            member_result = _process_member_stream_payload(
+                payload,
+                member_secret,
+                enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+            )
+            if member_result is None:
+                continue
+            block, event_type = member_result
+            yield block, event_type
+        else:
+            normalized = payload if not enforce_openai_sdk_contract else _normalize_stream_event_payload(payload)
+            raw_event_type = normalized.get("type")
+            event_type = raw_event_type if isinstance(raw_event_type, str) else None
+            yield _format_normalized_stream_event(payload, normalized), event_type
         if event_type is not None and _is_response_stream_terminal_event_type(
             event_type,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
@@ -3250,6 +3276,8 @@ async def _stream_responses_via_websocket(
     allow_direct_egress: bool = True,
     enforce_openai_sdk_contract: bool = True,
     log_upstream_payload: bool = False,
+    allow_redirects: bool = True,
+    member_secret: str | None = None,
 ) -> AsyncGenerator[tuple[str, str | None], None]:
     """Yield ``(sse_block, event_type)`` pairs from the upstream websocket."""
     websocket_url = _to_websocket_upstream_url(url)
@@ -3397,6 +3425,7 @@ async def _stream_responses_via_websocket(
                 max_msg_size=max_event_bytes,
                 account_id=account_id,
                 hold_half_open_probe=True,
+                **({} if allow_redirects else {"allow_redirects": False}),
             )
         except Exception as exc:
             bytes_lease.release()
@@ -3481,6 +3510,7 @@ async def _stream_responses_via_websocket(
                 total_timeout_seconds=remaining_total_timeout,
                 max_event_bytes=max_event_bytes,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                **({"member_secret": member_secret} if member_secret is not None else {}),
             )
         )
         async for event, event_type in event_iter:
@@ -4056,6 +4086,122 @@ def _as_image_fetch_session(session: aiohttp.ClientSession) -> ImageFetchSession
     return cast(ImageFetchSession, session)
 
 
+def _require_member_direct_transport(base_url: str | None, route: ResolvedUpstreamRoute | None) -> None:
+    # A codex-lb member must never fall back to chatgpt.com or ride a ChatGPT egress route.
+    if not base_url or route is not None:
+        raise ValueError("codex-lb member requests need the member origin and the direct aiohttp transport")
+
+
+def _member_redacted_text(text: str, secret: str | None) -> str:
+    """A member's peer-authored text with its API key replaced, before any archive, log or client output."""
+    return text.replace(secret, "[REDACTED]") if secret and secret in text else text
+
+
+def member_redacted_decoded(value: Any, secret: str) -> tuple[Any, bool]:
+    """Redact ``secret`` from every DECODED string (keys and values) of a parsed JSON value.
+
+    Serialized text can hide the key behind escapes (``\\u0073k-...``, ``\\/``) that a text match misses;
+    the decoded strings cannot.
+    """
+    if not secret:
+        return value, False
+    if isinstance(value, str):
+        return (value.replace(secret, "[REDACTED]"), True) if secret in value else (value, False)
+    if isinstance(value, list):
+        items = [member_redacted_decoded(item, secret) for item in value]
+        return ([item for item, _ in items], True) if any(changed for _, changed in items) else (value, False)
+    if isinstance(value, dict):
+        changed = False
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            new_key, key_changed = member_redacted_decoded(key, secret)
+            new_item, item_changed = member_redacted_decoded(item, secret)
+            redacted[new_key] = new_item
+            changed = changed or key_changed or item_changed
+        return (redacted, True) if changed else (value, False)
+    return value, False
+
+
+def _member_redacted_json(payload: Any, secret: str | None) -> Any:
+    return member_redacted_decoded(payload, secret)[0] if secret else payload
+
+
+def _process_member_stream_payload(
+    payload: dict[str, JsonValue],
+    secret: str,
+    *,
+    enforce_openai_sdk_contract: bool,
+    source_block: str | None = None,
+) -> tuple[str, str | None] | None:
+    """Sanitize, classify ONCE, and SDK-normalize one member stream event.
+
+    Drops member quota frames (``codex.rate_limits``) by parsed JSON ``type`` (never trusting SSE
+    ``event:`` labels). Classifies terminal failures BEFORE any SDK rewrite (which drops ``error``
+    frame ``status``) and attaches the typed ``MemberFailure`` to the yielded ``ParsedSseBlock``.
+    """
+    if payload.get("type") == "codex.rate_limits":
+        return None
+    redacted, redact_changed = member_redacted_decoded(payload, secret)
+    raw_type = redacted.get("type")
+    is_terminal_candidate = raw_type in ("response.failed", "error") or (
+        raw_type is None and isinstance(redacted.get("error"), dict)
+    )
+    failure = None
+    working = redacted
+    if is_terminal_candidate:
+        from app.modules.proxy.codex_lb_errors import (
+            attach_member_failure,
+            normalize_member_terminal_payload,
+        )
+
+        working = deepcopy(redacted)
+        failure = normalize_member_terminal_payload(working)
+    normalized = working if not enforce_openai_sdk_contract else _normalize_stream_event_payload(working)
+    normalized_raw_type = normalized.get("type")
+    event_type = normalized_raw_type if isinstance(normalized_raw_type, str) else None
+    if source_block is not None and normalized is working and failure is None and not redact_changed:
+        block: str = _member_redacted_text(source_block, secret)
+    else:
+        block = _format_normalized_stream_event(working, normalized, source_block=source_block)
+    if failure is not None:
+        block = attach_member_failure(block, normalized, failure)
+    return block, event_type
+
+
+def _process_member_sse_block(
+    block: str,
+    secret: str,
+    *,
+    enforce_openai_sdk_contract: bool,
+) -> tuple[str, str | None] | None:
+    """A member HTTP SSE event decided on its assembled JSON: None drops it, else ``(block, event_type)``."""
+    payload = parse_sse_data_json(block)
+    if payload is None:
+        return _member_redacted_text(block, secret), None
+    return _process_member_stream_payload(
+        payload,
+        secret,
+        enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+        source_block=block,
+    )
+
+
+def _member_websocket_transport_kwargs(member_secret: str | None) -> dict[str, Any]:
+    return {"allow_redirects": False, "member_secret": member_secret} if member_secret is not None else {}
+
+
+def _member_no_redirect_kwargs(codex_lb_member: bool) -> dict[str, Any]:
+    # A member answers for its own origin; a followed redirect would carry its key elsewhere.
+    return {"allow_redirects": False} if codex_lb_member else {}
+
+
+def _normalize_member_proxy_error(exc: ProxyResponseError, access_token: str) -> ProxyResponseError:
+    from app.modules.proxy.codex_lb_errors import normalize_member_proxy_error
+
+    # Receipt time turns a member's Retry-After into an absolute key-limit deadline.
+    return normalize_member_proxy_error(exc, access_token, received_at=time.time())
+
+
 async def stream_responses(
     payload: ResponsesRequest,
     headers: Mapping[str, str],
@@ -4079,8 +4225,11 @@ async def stream_responses(
     max_sse_event_bytes: int | None = None,
     error_body_max_bytes: int | None = None,
     max_stream_bytes: int | None = None,
+    codex_lb_member: bool = False,
 ) -> AsyncGenerator[str, None]:
     effective_allow_direct_egress = allow_direct_egress or (route is None and session is not None)
+    # A codex-lb member's quota is never live-ingested or relayed as this pool's quota.
+    suppress_live_usage = suppress_live_usage or codex_lb_member
     # aclosing() at every hop lets a consumer's aclose() reach the upstream
     # response teardown synchronously instead of via the asyncgen finalizer.
     async with (
@@ -4109,6 +4258,7 @@ async def stream_responses(
                 max_sse_event_bytes=MAX_SSE_EVENT_BYTES if max_sse_event_bytes is None else max_sse_event_bytes,
                 error_body_max_bytes=error_body_max_bytes,
                 max_stream_bytes=max_stream_bytes,
+                codex_lb_member=codex_lb_member,
             )
         ) as upstream_events,
     ):
@@ -4146,8 +4296,12 @@ async def _stream_responses_with_session(
     max_sse_event_bytes: int,
     error_body_max_bytes: int | None = None,
     max_stream_bytes: int | None = None,
+    codex_lb_member: bool = False,
 ) -> AsyncGenerator[str, None]:
     settings = with_dashboard_overrides(get_settings())
+    if codex_lb_member:
+        _require_member_direct_transport(base_url, route)
+    member_secret = access_token if codex_lb_member else None
     headers = apply_codex_installation_headers(
         headers,
         codex_installation_id,
@@ -4251,7 +4405,9 @@ async def _stream_responses_with_session(
     )
     payload_dict = websocket_payload_dict if transport == "websocket" else http_payload_dict
     active_native_egress_client = (
-        native_egress_client or discover_native_egress_client() if route is None and transport == "http" else None
+        native_egress_client or discover_native_egress_client()
+        if route is None and transport == "http" and not codex_lb_member
+        else None
     )
     payload_json = (
         json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
@@ -4527,6 +4683,7 @@ async def _stream_responses_with_session(
                 headers=current_headers,
                 skip_auto_headers=frozenset({aiohttp.hdrs.ACCEPT_ENCODING}),
                 timeout=current_timeout,
+                **_member_no_redirect_kwargs(codex_lb_member),
             ) as python_response:
                 yield python_response
 
@@ -4545,12 +4702,15 @@ async def _stream_responses_with_session(
                     account_id=codex_lb_account_id,
                     chatgpt_account_id=account_id,
                 )
-            if resp.status >= 400:
+            if resp.status >= 400 or (codex_lb_member and resp.status >= 300):
                 if raise_for_status:
-                    error_payload = (
-                        await _error_payload_from_response(resp, max_body_bytes=error_body_max_bytes)
-                        if error_body_max_bytes is not None
-                        else await _error_payload_from_response(resp)
+                    error_payload = _member_redacted_json(
+                        (
+                            await _error_payload_from_response(resp, max_body_bytes=error_body_max_bytes)
+                            if error_body_max_bytes is not None
+                            else await _error_payload_from_response(resp)
+                        ),
+                        member_secret,
                     )
                     error_code, error_message = _error_details_from_envelope(error_payload)
                     retry_after_header = _safe_retry_after_header(getattr(resp, "headers", None))
@@ -4571,7 +4731,7 @@ async def _stream_responses_with_session(
                         retry_after_seconds=_retry_after_seconds_from_header(retry_after_header),
                         retry_after_header=retry_after_header,
                     )
-                event = await _error_event_from_response(resp)
+                event = _member_redacted_json(await _error_event_from_response(resp), member_secret)
                 error_code, error_message = _error_details_from_failed_event(event)
                 event_block = format_sse_event(event)
                 archive_text(
@@ -4590,7 +4750,9 @@ async def _stream_responses_with_session(
                 return
 
             if non_streaming_http:
-                response_payload = cast(JsonValue, await resp.json(content_type=None))
+                response_payload = cast(
+                    JsonValue, _member_redacted_json(await resp.json(content_type=None), member_secret)
+                )
                 event_block, normalized_event_type = _non_streaming_response_event(response_payload)
                 seen_terminal = True
                 archive_json(
@@ -4619,10 +4781,21 @@ async def _stream_responses_with_session(
                 async for event_block in direct_events:
                     last_stream_activity_at = time.monotonic()
                     event_block = _normalize_sse_event_block(event_block)
-                    event_block, normalized_event_type = _normalize_stream_payload_for_http_block(
-                        event_block,
-                        enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                    )
+                    if member_secret is not None:
+                        member_result = _process_member_sse_block(
+                            event_block,
+                            member_secret,
+                            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                        )
+                        if member_result is None:
+                            # Read off the assembled JSON: a member's quota never reaches the client.
+                            continue
+                        event_block, normalized_event_type = member_result
+                    else:
+                        event_block, normalized_event_type = _normalize_stream_payload_for_http_block(
+                            event_block,
+                            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                        )
                     if isinstance(normalized_event_type, str) and (
                         normalized_event_type in _RESPONSE_STREAM_TERMINAL_EVENT_TYPES
                         or (normalized_event_type == "error" and not enforce_openai_sdk_contract)
@@ -4777,11 +4950,14 @@ async def _stream_responses_with_session(
                         route_trace=route_trace,
                         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                         log_upstream_payload="upstream_payload" in settings.trace_channels,
+                        **_member_websocket_transport_kwargs(member_secret),
                     )
                 ) as ws_events:
                     async for event_block, event_type in ws_events:
                         if status_code is None:
                             status_code = 101
+                        if codex_lb_member and event_type == "codex.rate_limits":
+                            continue
                         if event_type is not None and _is_response_stream_terminal_event_type(
                             event_type,
                             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
@@ -4790,17 +4966,25 @@ async def _stream_responses_with_session(
                         yield event_block
             except aiohttp.WSServerHandshakeError as exc:
                 if not _should_fallback_to_http_after_websocket_handshake_error(transport_mode, exc):
-                    error_payload = _error_payload_from_websocket_handshake_error(exc)
+                    error_payload = _member_redacted_json(
+                        _error_payload_from_websocket_handshake_error(exc), member_secret
+                    )
                     error_code, error_message = _error_details_from_envelope(error_payload)
+                    retry_after_header = _safe_retry_after_header(getattr(exc, "headers", None))
                     status_code = exc.status
                     if error_message is None:
-                        error_message = exc.message or str(exc)
+                        error_message = _member_redacted_text(exc.message or str(exc), member_secret)
                     if error_code is None:
                         error_code = "upstream_error"
                     response_error_code = cast(str, error_code)
                     response_error_message = cast(str, error_message)
                     if raise_for_status:
-                        raise ProxyResponseError(exc.status, error_payload) from exc
+                        raise ProxyResponseError(
+                            exc.status,
+                            error_payload,
+                            retry_after_seconds=_retry_after_seconds_from_header(retry_after_header),
+                            retry_after_header=retry_after_header,
+                        ) from exc
                     yield format_local_sse_event(
                         synthetic_stream_failure_event(
                             response_error_code, response_error_message, response_id=get_request_id()
@@ -4811,7 +4995,7 @@ async def _stream_responses_with_session(
                 async with contextlib.aclosing(
                     _stream_via_http_after_websocket_rejection(
                         rejection_status=exc.status,
-                        rejection_message=str(exc),
+                        rejection_message=_member_redacted_text(str(exc), member_secret),
                     )
                 ) as fallback_events:
                     async for event_block in fallback_events:
@@ -4822,7 +5006,7 @@ async def _stream_responses_with_session(
                 async with contextlib.aclosing(
                     _stream_via_http_after_websocket_rejection(
                         rejection_status=exc.status_code,
-                        rejection_message=str(exc),
+                        rejection_message=_member_redacted_text(str(exc), member_secret),
                     )
                 ) as fallback_events:
                     async for event_block in fallback_events:
@@ -4832,6 +5016,10 @@ async def _stream_responses_with_session(
                 async for event_block in http_events:
                     yield event_block
     except ProxyResponseError as exc:
+        if codex_lb_member:
+            member_exc = _normalize_member_proxy_error(exc, access_token)
+            status_code = member_exc.status_code
+            raise member_exc from exc
         status_code = exc.status_code
         raise
     except StreamIdleTimeoutError:
@@ -5164,7 +5352,7 @@ async def _stream_responses_with_session(
             started_at=started_at,
             status_code=status_code,
             error_code=error_code,
-            error_message=error_message,
+            error_message=_member_redacted_text(error_message, member_secret) if error_message else error_message,
             failure_phase=failure_phase,
             failure_detail=failure_detail,
             failure_exception_type=failure_exception_type,
@@ -5275,7 +5463,11 @@ async def compact_responses(
     allow_direct_egress: bool = True,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
+    base_url: str | None = None,
+    codex_lb_member: bool = False,
 ) -> CompactResponsePayload:
+    if codex_lb_member:
+        _require_member_direct_transport(base_url, route)
     async with lease_http_session(session) as client_session:
         transport = _CompactCommandTransport(
             payload=payload,
@@ -5290,8 +5482,15 @@ async def compact_responses(
             allow_direct_egress=allow_direct_egress,
             synthesize_routing_hint=synthesize_routing_hint,
             thread_cache_identity=thread_cache_identity,
+            base_url=base_url,
+            codex_lb_member=codex_lb_member,
         )
-        return await transport.execute()
+        if not codex_lb_member:
+            return await transport.execute()
+        try:
+            return await transport.execute()
+        except ProxyResponseError as exc:
+            raise _normalize_member_proxy_error(exc, access_token) from exc
 
 
 @dataclass(slots=True)
@@ -5308,11 +5507,14 @@ class _CompactCommandTransport:
     allow_direct_egress: bool = False
     synthesize_routing_hint: bool = False
     thread_cache_identity: ThreadCacheIdentity | None = None
+    base_url: str | None = None
+    codex_lb_member: bool = False
 
     async def execute(self) -> CompactResponsePayload:
         settings = with_dashboard_overrides(get_settings())
         native_header_order = _native_responses_header_order(self.headers)
-        upstream_base = settings.upstream_base_url.rstrip("/")
+        upstream_base = (self.base_url or settings.upstream_base_url).rstrip("/")
+        member_secret = self.access_token if self.codex_lb_member else None
         url = f"{upstream_base}/codex/responses"
         require_route_or_direct_egress_opt_in(
             route=self.route,
@@ -5428,7 +5630,7 @@ class _CompactCommandTransport:
 
         @asynccontextmanager
         async def _direct_response_context() -> AsyncGenerator[aiohttp.ClientResponse | NativeEgressResponse]:
-            native_client = discover_native_egress_client()
+            native_client = None if self.codex_lb_member else discover_native_egress_client()
             if native_client is not None:
                 try:
                     native_response = await native_client.request(
@@ -5451,7 +5653,11 @@ class _CompactCommandTransport:
                         yield native_response
                     return
             async with self.session.post(
-                url, json=payload_dict, headers=upstream_headers, timeout=timeout
+                url,
+                json=payload_dict,
+                headers=upstream_headers,
+                timeout=timeout,
+                **_member_no_redirect_kwargs(self.codex_lb_member),
             ) as python_response:
                 yield python_response
 
@@ -5514,13 +5720,15 @@ class _CompactCommandTransport:
             # Native-to-aiohttp and routed fallback must share the budget with response reads.
             async with compact_deadline, _response_context() as resp:
                 status_code = resp.status
-                if resp.status >= 400:
+                if resp.status >= 400 or (self.codex_lb_member and resp.status >= 300):
                     if self.route is not None:
                         error_payload = await _codex_error_payload_from_response(resp)
                     elif isinstance(resp, NativeEgressResponse):
                         error_payload = await _error_payload_from_raw_body(cast(ErrorResponse, resp), await resp.read())
                     else:
                         error_payload = await _error_payload_from_response(cast(ErrorResponse, resp))
+                    error_payload = _member_redacted_json(error_payload, member_secret)
+                    retry_after_header = _safe_retry_after_header(getattr(resp, "headers", None))
                     archive_json(
                         direction="server_to_codex",
                         kind="compact",
@@ -5543,6 +5751,8 @@ class _CompactCommandTransport:
                         retryable_same_contract=retryable_same_contract,
                         failure_detail=failure_detail,
                         upstream_status_code=resp.status,
+                        retry_after_seconds=_retry_after_seconds_from_header(retry_after_header),
+                        retry_after_header=retry_after_header,
                     )
                 try:
                     data = await _compact_response_payload_from_success_response(
@@ -5593,7 +5803,7 @@ class _CompactCommandTransport:
                         failure_exception_type=failure_exception_type,
                         upstream_status_code=resp.status,
                     ) from exc
-                raw_data = data
+                raw_data = data = _member_redacted_json(data, member_secret)
                 data = _normalize_compact_response_payload_shape(data)
                 parsed = parse_compact_response_payload(data)
                 archive_json(
@@ -5772,10 +5982,12 @@ class _CompactCommandTransport:
                 started_at=started_at,
                 status_code=status_code,
                 error_code=error_code,
-                error_message=error_message,
+                error_message=_member_redacted_text(error_message, member_secret) if error_message else error_message,
                 failure_phase=failure_phase,
                 payload_object=payload_object,
-                failure_detail=failure_detail,
+                failure_detail=_member_redacted_text(failure_detail, member_secret)
+                if failure_detail
+                else failure_detail,
                 failure_exception_type=failure_exception_type,
                 retryable_same_contract=retryable_same_contract,
             )

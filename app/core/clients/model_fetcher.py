@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import cast
 
 import aiohttp
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 _FETCH_TIMEOUT_SECONDS = 15.0
 _CODEX_CONTROL_ORIGINATOR = "codex_cli_rs"
 _MODEL_DISCOVERY_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT_ENCODING})
+_MEMBER_SLUG_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 class ModelFetchError(Exception):
@@ -237,6 +239,49 @@ async def fetch_models_for_plan(
             continue
 
     return result
+
+
+async def fetch_member_model_slugs(backend_base_url: str, api_key: str) -> frozenset[str]:
+    """Model slugs of a codex-lb upstream member, from ``<backend_base_url>/codex/models``.
+
+    Plain aiohttp only (no upstream route, no native egress), redirects are never
+    followed, and a failure's body is never read. Only ``models[].slug`` is taken,
+    and only slugs of a bounded safe shape: nothing else the peer sends is parsed,
+    logged or copied into an exception, so a peer echoing the key cannot leak it.
+    """
+    client_version = await get_codex_version_cache().get_version()
+    url = f"{backend_base_url.rstrip('/')}/codex/models?client_version={client_version}"
+    headers = _build_model_discovery_headers(api_key, None, client_version=client_version)
+    try:
+        async with lease_http_session() as session:
+            async with session.get(
+                url,
+                headers=headers,
+                skip_auto_headers=_MODEL_DISCOVERY_SKIP_AUTO_HEADERS,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS),
+            ) as resp:
+                if resp.status != 200:
+                    raise ModelFetchError(resp.status, f"HTTP {resp.status}")
+                data = await resp.json(content_type=None)
+    except ModelFetchError:
+        raise
+    except asyncio.TimeoutError as exc:
+        raise ModelFetchError(504, "Member models API timed out", transport_error=True) from exc
+    except (aiohttp.ClientError, OSError, ValueError) as exc:
+        raise ModelFetchError(
+            0, f"Transport error during member model fetch: {type(exc).__name__}", transport_error=True
+        ) from None
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        raise ModelFetchError(502, "Invalid member models response")
+    return frozenset(
+        slug
+        for entry in models
+        if isinstance(entry, dict)
+        and isinstance(slug := entry.get("slug"), str)
+        and _MEMBER_SLUG_PATTERN.fullmatch(slug)
+    )
 
 
 async def _fetch_models_direct_python(url: str, headers: dict[str, str]) -> object:

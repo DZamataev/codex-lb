@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value
 from app.core.plan_types import account_plan_matches_allowed, normalize_account_plan_type
 from app.db.models import Account, AdditionalUsageHistory
+from app.modules.accounts.codex_lb_member import CODEX_LB_PLAN_TYPE, is_codex_lb
 from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.usage.additional_quota_keys import (
     canonicalize_additional_quota_key,
@@ -40,6 +41,34 @@ class _ModelAccountFilterResult:
 
 
 def _filter_accounts_for_model_with_catalog_evidence(
+    accounts: list[Account],
+    model: str,
+    *,
+    registry: ModelRegistry,
+    service_tier: str | None = None,
+    additional_quota_can_override_account_catalog: bool = False,
+) -> _ModelAccountFilterResult:
+    # Members never match by plan: their own catalog already admitted them for ``model``
+    # (``members.without_uncatalogued_members``), so they pass and count as catalog evidence.
+    members = [account for account in accounts if is_codex_lb(account)]
+    result = _filter_plan_accounts_for_model(
+        [account for account in accounts if not is_codex_lb(account)] if members else accounts,
+        model,
+        registry=registry,
+        service_tier=service_tier,
+        additional_quota_can_override_account_catalog=additional_quota_can_override_account_catalog,
+    )
+    if not members:
+        return result
+    general_ids = result.general_model_account_ids
+    return replace(
+        result,
+        accounts=[*result.accounts, *members],
+        general_model_account_ids=None if general_ids is None else general_ids | {account.id for account in members},
+    )
+
+
+def _filter_plan_accounts_for_model(
     accounts: list[Account],
     model: str,
     *,
@@ -204,6 +233,9 @@ def _additional_quota_eligibility(
     fresh_secondary: dict[str, AdditionalUsageHistory],
     now: float,
 ) -> str:
+    if account_plan_type == CODEX_LB_PLAN_TYPE:
+        # A member is exempt from canonical additional-quota gating: its peer enforces its own quota.
+        return "eligible"
     latest_primary_entry = latest_primary.get(account_id)
     latest_secondary_entry = latest_secondary.get(account_id)
     primary_entry = fresh_primary.get(account_id)

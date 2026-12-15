@@ -234,6 +234,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
+from app.modules.proxy.account_cache import is_account_routing_unavailable
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _extract_model_class,
@@ -242,6 +243,7 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+from app.modules.proxy.codex_lb_errors import is_member_account
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
@@ -265,6 +267,7 @@ from app.modules.proxy.load_balancer import (
     effective_account_concurrency_caps,
     effective_routing_tunables,
 )
+from app.modules.proxy.member_ingress import codex_lb_members_ineligible, request_allows_codex_lb_members
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.tool_call_dedupe import (
     dedupe_replayed_side_effect_input_items,
@@ -1032,6 +1035,28 @@ async def _release_http_bridge_retry_circuit_half_open_deferring_cancellation(
     return await _await_task_deferring_cancellation(release_task)
 
 
+def _refuse_member_send_if_ineligible_or_held(session: Any, request_state: _WebSocketRequestState) -> None:
+    """The last check before a turn crosses a member's socket.
+
+    A turn can pass session reuse, then wait for admission while a hold lands (or it was never eligible):
+    refused here it is still undispatched, so cleanup settles it as a local pre-dispatch refusal.
+    """
+    account = getattr(session, "account", None)
+    if account is None or not is_member_account(account):
+        return
+    if request_state.codex_lb_members_allowed and not is_account_routing_unavailable(account.id):
+        return
+    raise ProxyResponseError(
+        503,
+        openai_error(
+            "preferred_account_unavailable",
+            "The upstream member cannot take this request right now; retry.",
+            error_type="server_error",
+        ),
+        local_pre_dispatch_refusal=True,
+    )
+
+
 async def _send_http_bridge_request_text_with_archive_id(
     session: "_HTTPBridgeSession",
     request_state: _WebSocketRequestState,
@@ -1053,6 +1078,7 @@ async def _send_http_bridge_request_text_with_archive_id(
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
     _enforce_http_bridge_response_create_text_size(request_state, text_data)
+    _refuse_member_send_if_ineligible_or_held(session, request_state)
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -1492,6 +1518,7 @@ class _HTTPBridgeRequestSubmitMixin:
             transport=transport,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             api_key=api_key,
+            codex_lb_members_allowed=request_allows_codex_lb_members(payload) and not codex_lb_members_ineligible(),
             request_usage_budget=estimate_api_key_request_usage(payload, upstream_payload=upstream_payload_base),
             previous_response_id=payload.previous_response_id,
             session_id=_normalize_session_id(session_id),

@@ -23,6 +23,7 @@ from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings, QuotaPlannerDecision
 from app.db.session import get_background_session
+from app.modules.accounts.codex_lb_member import is_codex_lb, require_chatgpt_account
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
@@ -552,6 +553,9 @@ class QuotaWarmupService:
             return False, "dry_run_enabled"
         if account.status != AccountStatus.ACTIVE:
             return False, f"account_status_{account.status.value}"
+        if is_codex_lb(account):
+            # The planner warms ChatGPT usage windows; a codex-lb member has none.
+            return False, "codex_lb_member"
 
         latest = (await self._usage.latest_by_account()).get(account.id)
         if _sample_blocks_short_window_planning(latest):
@@ -622,6 +626,7 @@ class QuotaWarmupService:
                 "generate": False,
             }
         )
+        require_chatgpt_account(account)
         headers = {"x-request-id": request_id, "user-agent": "codex-lb-quota-planner"}
         access_token = self._encryptor.decrypt(account.access_token_encrypted)
         upstream_account_id = account.chatgpt_account_id

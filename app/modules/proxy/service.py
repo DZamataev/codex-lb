@@ -763,6 +763,7 @@ from app.modules.proxy.load_balancer import (
     effective_account_concurrency_caps,
     effective_routing_tunables,
 )
+from app.modules.proxy.member_ingress import codex_lb_members_ineligible
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.ring_membership import (
     RingMembershipService,
@@ -1746,7 +1747,9 @@ class ProxyService(
         fallback_on_preferred_account_unavailable: bool = True,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
         redact_sensitive_details: bool = False,
+        allow_codex_lb_members: bool = False,
     ) -> AccountSelection:
+        allow_codex_lb_members = allow_codex_lb_members and not codex_lb_members_ineligible()
         remaining_budget = self._remaining_budget_seconds(deadline)
         if remaining_budget <= 0:
             logger.warning(
@@ -1925,6 +1928,7 @@ class ProxyService(
                         allow_usage_exhaustion_error=not required_preferred_account,
                         api_key_id=api_key_id,
                         api_key_stream_fair_share_threshold_pct=api_key_fair_share_threshold_pct,
+                        allow_codex_lb_members=allow_codex_lb_members,
                     )
                     if preferred_selection.account is not None:
                         logger.info(
@@ -1989,6 +1993,7 @@ class ProxyService(
                     api_key_id=api_key_id,
                     api_key_stream_fair_share_threshold_pct=api_key_fair_share_threshold_pct,
                     routing_tunables=routing_tunables,
+                    allow_codex_lb_members=allow_codex_lb_members,
                 )
                 if selection.account is not None and selection.account.id in excluded_account_ids_set:
                     logger.warning(
@@ -2076,6 +2081,8 @@ class ProxyService(
         settings = await get_settings_cache().get()
         return await self._load_balancer.check_opportunistic_admission(
             dashboard_settings=settings,  # C2-3 resilience toggles
+            # Admission judges the pool the route will use: members unless its ingress marked them ineligible.
+            allow_codex_lb_members=not codex_lb_members_ineligible(),
             model=model,
             service_tier=service_tier,
             observe_only=observe_only,

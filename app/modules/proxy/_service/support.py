@@ -46,6 +46,7 @@ from app.modules.api_keys.service import (
 from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
+from app.modules.proxy.codex_lb_errors import member_health_error
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
 from app.modules.proxy.load_balancer import (
     AccountLease,
@@ -914,6 +915,10 @@ class _StreamSettlement:
     # sample ends its generation span here; the row's ``latency_ms`` keeps
     # measuring to the generator's close (downstream flush, upstream EOF).
     upstream_terminal_at: float | None = None
+    # A codex-lb member's own error code, kept for ``request_logs.upstream_error_code`` after normalization,
+    # and this attempt's member failure (it carries a key-limit deadline to the health write).
+    member_upstream_error_code: str | None = None
+    member_failure: Any = None
 
     def reset(self) -> None:
         fresh = type(self)()
@@ -921,6 +926,8 @@ class _StreamSettlement:
 
 
 def _stream_settlement_error_payload(settlement: _StreamSettlement) -> UpstreamError:
+    if settlement.error is not None and settlement.member_failure is not None:
+        return member_health_error(settlement.error, settlement.member_failure)
     if settlement.error is not None:
         return settlement.error
     payload: UpstreamError = {}
@@ -963,6 +970,9 @@ class _DeferredAccountBackoffLifecycle:
     pending_backoffs: dict[str, Account] = field(default_factory=dict)
     settlement_owned: bool = False
     settlement_confirmed: bool = False
+    # The request's deferred stream-health lane (shared with its request state): codex-lb member handshake
+    # failures wait here for reservation settlement like every other keyed health write.
+    keyed_stream_health: list[_DeferredKeyedStreamHealthPenalty] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1068,6 +1078,10 @@ class _WebSocketRequestState:
     reasoning_effort: str | None
     api_key_reservation: ApiKeyUsageReservationData | None
     started_at: float
+    # Whether a codex-lb upstream member may serve this turn: never for file-bearing or ingress-marked requests.
+    codex_lb_members_allowed: bool = False
+    # The member failure of this request's latest attempt (normalized terminal frame), for its health record.
+    member_failure: Any = None
     responses_lite_model: str | None = None
     latency_first_token_ms: int | None = None
     ttft_reasoning_deltas: dict[tuple[str | None, int | None, int | None], _TTFTReasoningDeltaState] = field(

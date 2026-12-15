@@ -24,6 +24,9 @@ export function AccountSubscriptionDialog({ account, readOnly = false, busy = fa
   const [error, setError] = useState<string | null>(null);
   const disabled = readOnly || busy || saving;
 
+  // Subscription terms describe a purchased ChatGPT seat; a codex-lb member has none.
+  if (account.kind === "codex_lb") return null;
+
   return <>
     <Button type="button" variant="outline" disabled={disabled} onClick={() => {
       setExpiresOn(account.subscriptionExpiresOn ?? "");

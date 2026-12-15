@@ -220,6 +220,7 @@ from app.db.models import Account, AccountStatus, ModelSource
 from app.db.session import detach_session_objects, get_background_session
 from app.dependencies import ProxyContext, get_proxy_context, get_proxy_websocket_context
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import CODEX_LB_PLAN_TYPE, pool_quota_accounts
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
@@ -330,6 +331,11 @@ from app.modules.proxy.images_observability import (
     IMAGE_ROUTE_STARTED_AT_STATE,
     IMAGE_ROUTE_STREAM_STATE,
     record_images_route_observability,
+)
+from app.modules.proxy.member_ingress import (
+    codex_lb_members_ineligible_scope,
+    codex_lb_members_ineligible_stream,
+    request_allows_codex_lb_members,
 )
 from app.modules.proxy.request_policy import (
     apply_api_key_enforcement,
@@ -2437,7 +2443,10 @@ async def _build_codex_usage_payload_for_api_key(api_key: ApiKeyData) -> RateLim
             # Codex-shaped route needs the same fallback or the client reads
             # `rate_limit: null` and paints its synthetic exhausted snapshot.
             limits = _ordered_aggregate_limits(await _build_aggregate_credit_limits(session))
-        plan_type = _plan_type_for_accounts(await keys_repo.list_all_accounts())
+        plan_type = _plan_type_for_accounts(
+            # load_only(id, plan_type, status) rows: a member is recognized by its fixed plan type.
+            [account for account in await keys_repo.list_all_accounts() if account.plan_type != CODEX_LB_PLAN_TYPE]
+        )
 
     primary_credit_limit = _select_codex_usage_limit(limits, "5h") or _select_codex_usage_limit(limits, "daily")
     secondary_credit_limit = _select_codex_usage_limit(limits, "7d") or _select_codex_usage_limit(limits, "weekly")
@@ -2724,7 +2733,10 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     if not account_ids:
         return {}
 
-    account_map = {account.id: account for account in await _load_accounts_by_id(session, account_ids)}
+    # Pool quota is ChatGPT-only (operator Q1): member rows never enter the aggregate windows.
+    account_map = {
+        account.id: account for account in pool_quota_accounts(await _load_accounts_by_id(session, account_ids))
+    }
     if not account_map:
         return {}
 
@@ -3603,6 +3615,8 @@ async def _resolve_image_host_model_for_api_key(
     async with get_background_session() as session:
         accounts = await ApiKeysRepository(session).list_accounts_by_ids(assigned_ids)
         detach_session_objects(session)
+    # Image requests never reach a codex-lb upstream member (load_only rows: recognized by plan type).
+    accounts = [account for account in accounts if account.plan_type != CODEX_LB_PLAN_TYPE]
     encryptor = TokenEncryptor()
     scoped_account_states = [
         AccountState(
@@ -3769,6 +3783,7 @@ async def _proxy_images_generation_request(
         api_key_reservation=None,
         client_ip=resolve_request_client_host(request),
     )
+    upstream = codex_lb_members_ineligible_stream(upstream)
 
     # ``images_service`` populates ``response_id`` once the upstream stream
     # surfaces the Responses id, so we can rewrite the request log's model
@@ -4081,6 +4096,7 @@ async def _proxy_images_edit_request(
         api_key_reservation=None,
         client_ip=resolve_request_client_host(request),
     )
+    upstream = codex_lb_members_ineligible_stream(upstream)
 
     captured: dict[str, object] = {}
 
@@ -4896,9 +4912,11 @@ async def v1_chat_completions(
         # Opportunistic admission gates subscription *account* capacity;
         # source-routed requests use no account, so a closed/empty pool must
         # not reject them.
-        admission_denial = await _opportunistic_admission_denial(
-            request, context, api_key, model=responses_payload.model
-        )
+        # Chat Completions never reach a codex-lb member, so admission must not count one.
+        with codex_lb_members_ineligible_scope():
+            admission_denial = await _opportunistic_admission_denial(
+                request, context, api_key, model=responses_payload.model
+            )
         if admission_denial is not None:
             return admission_denial
     bridge_active = (
@@ -4948,6 +4966,7 @@ async def v1_chat_completions(
             downstream_turn_state=downstream_turn_state,
             http_bridge_active=True,
         )
+        stream = codex_lb_members_ineligible_stream(stream)
         stream = _guard_chat_bridge_reservation(stream, reservation=reservation, service=context.service)
     else:
         stream = context.service.stream_responses(
@@ -4961,6 +4980,7 @@ async def v1_chat_completions(
             suppress_text_done_events=True,
             client_ip=resolve_request_client_host(request),
         )
+        stream = codex_lb_members_ineligible_stream(stream)
     startup_probe_timeout = (
         _CURSOR_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS
         if cursor_compat_client
@@ -7041,7 +7061,8 @@ async def _stream_responses(
         except ClientPayloadError as exc:
             error = openai_client_payload_error(exc)
             return _logged_error_json_response(request, 400, error)
-    admission_denial = await _opportunistic_admission_denial(request, context, api_key, model=payload.model)
+    with codex_lb_members_ineligible_scope(not request_allows_codex_lb_members(payload)):
+        admission_denial = await _opportunistic_admission_denial(request, context, api_key, model=payload.model)
     if admission_denial is not None:
         return admission_denial
     owns_reservation = api_key_reservation_override is None
@@ -7483,7 +7504,8 @@ async def _collect_responses(
         service_tier_was_enforced=service_tier_was_enforced,
     )
     validate_model_access(api_key, payload.model)
-    admission_denial = await _opportunistic_admission_denial(request, context, api_key, model=payload.model)
+    with codex_lb_members_ineligible_scope(not request_allows_codex_lb_members(payload)):
+        admission_denial = await _opportunistic_admission_denial(request, context, api_key, model=payload.model)
     if admission_denial is not None:
         return admission_denial
     reservation = await _enforce_request_limits(
@@ -7760,13 +7782,14 @@ async def _compact_responses(
     except ClientPayloadError as exc:
         error = openai_client_payload_error(exc)
         return _logged_error_json_response(request, 400, error)
-    admission_denial = await _opportunistic_admission_denial(
-        request,
-        context,
-        api_key,
-        model=payload.model,
-        lease_kind="response_create",
-    )
+    with codex_lb_members_ineligible_scope(not request_allows_codex_lb_members(payload)):
+        admission_denial = await _opportunistic_admission_denial(
+            request,
+            context,
+            api_key,
+            model=payload.model,
+            lease_kind="response_create",
+        )
     if admission_denial is not None:
         return admission_denial
     reservation = await _enforce_request_limits(

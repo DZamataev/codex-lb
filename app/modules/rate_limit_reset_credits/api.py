@@ -47,6 +47,7 @@ from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.db.models import Account, AccountStatus
 from app.dependencies import AccountsContext, get_accounts_context
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import ChatGPTCredentialRequired, require_chatgpt_account
 from app.modules.accounts.schemas import AccountUsageResetConsumeRequest
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.rate_limit_reset_credits.redeem_coordination import (
@@ -144,6 +145,10 @@ async def get_rate_limit_reset_credits(
     if account is None or account.delete_requested_at is not None:
         await store.invalidate(account_id)
         return None
+    try:
+        require_chatgpt_account(account)
+    except ChatGPTCredentialRequired as exc:
+        raise DashboardConflictError(str(exc), code=exc.code) from exc
     if account.status in _NON_REDEEMABLE_STATUSES or not account.chatgpt_account_id:
         await store.invalidate(account_id)
         return None
@@ -171,6 +176,10 @@ async def consume_rate_limit_reset_credit(
     # the synchronous delete 404'd here once the row was removed.
     if account is None or account.delete_requested_at is not None:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
+    try:
+        require_chatgpt_account(account)
+    except ChatGPTCredentialRequired as exc:
+        raise DashboardConflictError(str(exc), code=exc.code) from exc
 
     store = get_rate_limit_reset_credits_store()
 

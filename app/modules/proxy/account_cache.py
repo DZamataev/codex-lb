@@ -18,7 +18,7 @@ from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
-from app.core.clock import REAL_SCHEDULER, Scheduler, scheduler_for
+from app.core.clock import REAL_SCHEDULER, Scheduler, clock_for, scheduler_for
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, accounts_total
 from app.core.shutdown import wait_for_tasks_to_drain
 from app.core.utils.shared_future import wait_on_shared_future
@@ -138,6 +138,10 @@ class RoutingAvailabilityCache:
         self._local_marks: dict[str, object] = {}
         self._local_clears: dict[str, object] = {}
         self._pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
+        # codex-lb member holds: (reason, hold_until) from the committed rows, plus holds
+        # this replica wrote since its last refresh (kept until a later refresh reads them).
+        self._member_holds: dict[str, tuple[str, int | None]] = {}
+        self._local_member_holds: dict[str, tuple[str, int | None, object]] = {}
         self._refresh_lock = anyio.Lock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
@@ -182,8 +186,24 @@ class RoutingAvailabilityCache:
             self._snapshot_reasons.pop(account_id, None)
         _request_account_routing_bump()
 
+    def note_member_hold(self, account_id: str, reason: str, until: int | None) -> None:
+        """Record a member hold this replica just wrote, so open sockets and bridge sessions see it at once."""
+        self._local_member_holds[account_id] = (reason, until, object())
+
+    def is_member_held(self, account_id: str, now: float | None = None) -> bool:
+        current = clock_for(self).time() if now is None else now
+        local = self._local_member_holds.get(account_id)
+        if local is not None and local[1] is not None and local[1] > current:
+            return True
+        hold = self._member_holds.get(account_id)
+        if hold is None:
+            return False
+        reason, until = hold
+        # A committed auth hold stays until the usage poller clears it; capacity holds expire on their own.
+        return reason == "auth" or (until is not None and until > current)
+
     def is_unavailable(self, account_id: str) -> bool:
-        if account_id in self._local_marks:
+        if account_id in self._local_marks or self.is_member_held(account_id):
             return True
         snapshot = self._snapshot
         if snapshot is None:
@@ -303,6 +323,7 @@ class RoutingAvailabilityCache:
         async with self._refresh_lock:
             marks_before_refresh = self._local_marks.copy()
             clears_before_refresh = self._local_clears.copy()
+            member_holds_before_refresh = self._local_member_holds.copy()
             factory = self._session_factory or SessionLocal
             session = factory()
             try:
@@ -313,8 +334,11 @@ class RoutingAvailabilityCache:
                         Account.deactivation_reason,
                         Account.refresh_token_encrypted,
                         Account.access_token_encrypted,
+                        Account.member_hold_reason,
+                        Account.member_hold_until,
                     )
                 )
+                member_holds: dict[str, tuple[str, int | None]] = {}
                 snapshot: dict[str, AccountStatus] = {}
                 snapshot_reasons: dict[str, str | None] = {}
                 snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
@@ -325,7 +349,9 @@ class RoutingAvailabilityCache:
                         refresh_token_encrypted = None
                         access_token_encrypted = None
                     else:
-                        account_id, status, reason, refresh_token_encrypted, access_token_encrypted = row
+                        account_id, status, reason, refresh_token_encrypted, access_token_encrypted = row[:5]
+                        if len(row) >= 7 and row[5] is not None:
+                            member_holds[account_id] = (row[5], row[6])
                     snapshot[account_id] = status
                     snapshot_reasons[account_id] = reason
                     snapshot_credentials[account_id] = (refresh_token_encrypted, access_token_encrypted)
@@ -338,6 +364,12 @@ class RoutingAvailabilityCache:
                     snapshot[account_id] = AccountStatus.ACTIVE
                     snapshot_reasons.pop(account_id, None)
             self._local_clears.clear()
+            self._member_holds = member_holds
+            self._local_member_holds = {
+                account_id: hold
+                for account_id, hold in self._local_member_holds.items()
+                if member_holds_before_refresh.get(account_id) is not hold
+            }
             self._snapshot = snapshot
             self._snapshot_reasons = snapshot_reasons
             self._snapshot_credentials = snapshot_credentials
@@ -377,6 +409,8 @@ class RoutingAvailabilityCache:
         self._local_marks.clear()
         self._local_clears.clear()
         self._pending_persist_marks.clear()
+        self._member_holds.clear()
+        self._local_member_holds.clear()
 
 
 def _publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:

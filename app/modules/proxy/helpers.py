@@ -16,6 +16,7 @@ from app.core.plan_types import normalize_rate_limit_plan_type
 from app.core.types import JsonValue
 from app.core.usage.types import UsageWindowRow, UsageWindowSummary
 from app.db.models import Account, AccountStatus, UsageHistory
+from app.modules.accounts.codex_lb_member import pool_quota_accounts
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
     RateLimitStatusDetailsData,
@@ -257,7 +258,12 @@ def _header_account_id(account_id: str | None) -> str | None:
 
 
 def _select_accounts_for_limits(accounts: Iterable[Account]) -> list[Account]:
-    return [account for account in accounts if account.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)]
+    # Pool quota is ChatGPT-only (operator Q1): a codex-lb member's quota shows on its own card only.
+    return [
+        account
+        for account in pool_quota_accounts(accounts)
+        if account.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)
+    ]
 
 
 def _summarize_window(

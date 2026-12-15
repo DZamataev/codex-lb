@@ -49,7 +49,8 @@ export function AccountProxyBinding({
   const selectedPoolEndpoint = selectedPoolEndpointId ? (endpointsById.get(selectedPoolEndpointId) ?? null) : null;
   const active = binding?.isActive ?? false;
 
-  if (!admin) {
+  // Proxy pools route ChatGPT upstream traffic; a codex-lb member always dials its own origin.
+  if (!admin || account.kind === "codex_lb") {
     return null;
   }
 

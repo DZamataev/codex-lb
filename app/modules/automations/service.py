@@ -29,6 +29,7 @@ from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings
 from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import is_codex_lb, require_chatgpt_account
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.automations.repository import (
     AutomationJobRecord,
@@ -1220,6 +1221,7 @@ class AutomationsService:
                 request_reset_at = account.reset_at
                 request_blocked_at = account.blocked_at
                 request_refresh_token_encrypted = account.refresh_token_encrypted
+                require_chatgpt_account(account)
                 access_token = self._encryptor.decrypt(account.access_token_encrypted)
                 route = await _resolve_upstream_route_for_account(
                     account,
@@ -2132,7 +2134,8 @@ class AutomationsService:
         *,
         include_paused_accounts: bool,
     ) -> bool:
-        if account.status in _AUTOMATION_ALWAYS_SKIPPED_ACCOUNT_STATUSES:
+        if account.status in _AUTOMATION_ALWAYS_SKIPPED_ACCOUNT_STATUSES or is_codex_lb(account):
+            # Automation pings spend ChatGPT usage windows; codex-lb members are skipped.
             return False
         if account.status == AccountStatus.PAUSED and not include_paused_accounts:
             return False

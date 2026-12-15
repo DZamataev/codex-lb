@@ -21,6 +21,8 @@ from app.core.clock import Scheduler
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
+from app.modules.accounts.codex_lb_member import is_codex_lb
+from app.modules.proxy._load_balancer.members import fresh_member_usage
 from app.modules.proxy._load_balancer.types import (
     AccountConcurrencyCaps,
     AccountLeaseKind,
@@ -226,6 +228,13 @@ def weekly_quota(
     monthly: UsageHistory | None = None,
     now_epoch: int,
 ) -> WeeklyQuota:
+    if member := is_codex_lb(account):
+        # Only a member's fresh (MEMBER_USAGE_FRESH_SECONDS), reported windows are quota evidence.
+        primary, secondary, monthly = (
+            fresh_member_usage(primary, now_epoch),
+            fresh_member_usage(secondary, now_epoch),
+            None,
+        )
     # An observed monthly-only fetch supersedes earlier rows in either weekly storage slot.
     primary = usage_core.current_usage_with_long_window(primary, monthly)
     secondary = usage_core.current_usage_with_long_window(secondary, monthly)
@@ -242,7 +251,8 @@ def weekly_quota(
         and used >= 0
         and usage_core.is_weekly_window_minutes(entry.window_minutes)
         and (entry.reset_at is None or entry.reset_at > now_epoch)
-        and usage_entry_is_recent_enough(entry.recorded_at, now=now_epoch)
+        # A member row already passed the member freshness horizon above.
+        and (member or usage_entry_is_recent_enough(entry.recorded_at, now=now_epoch))
         else None
     )
     has, unlimited, balance = extract_credit_status(primary, secondary)

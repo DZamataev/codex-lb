@@ -23,6 +23,7 @@ from app.core.usage.pricing import get_pricing_for_model
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, DashboardSettings, UsageHistory
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 
@@ -727,7 +728,8 @@ def selected_warmup_windows(value: str) -> tuple[str, ...]:
 
 
 def _account_is_safe_candidate(account: Account) -> bool:
-    return account.status == AccountStatus.ACTIVE
+    # Limit warm-up wakes ChatGPT usage windows; a codex-lb member has none to wake.
+    return account.status == AccountStatus.ACTIVE and not is_codex_lb(account)
 
 
 def _in_cooldown(attempt: AccountLimitWarmup | None, *, cooldown_seconds: int) -> bool:

@@ -224,6 +224,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy.affinity import (
     _extract_model_class,
 )
+from app.modules.proxy.codex_lb_errors import MemberFailure, inspect_member_websocket_frame, is_member_account
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
@@ -2612,7 +2613,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     raise RuntimeError("HTTP bridge upstream receive completed without a message")
                 if message.kind == "text" and message.text is not None:
                     session.last_upstream_close_code = None
-                    if EVENT_MARKER in message.text:
+                    if EVENT_MARKER in message.text and not is_member_account(getattr(session, "account", None)):
+                        # A member's quota is never live-ingested as this pool's.
                         publish_live_usage(
                             parse_rate_limit_event_text(message.text),
                             account_id=session.account.id,
@@ -2832,6 +2834,19 @@ class _HTTPBridgeUpstreamEventsMixin:
             scheduler = scheduler_for(self)
         if clock is None:
             clock = clock_for(self)
+        member_failure: MemberFailure | None = None
+        if is_member_account(getattr(session, "account", None)):
+            # Bridge clients read quota from headers only: member rate-limit frames are dropped, and
+            # member terminal frames get the normalized code before any replay or health decision.
+            member_frame = inspect_member_websocket_frame(text)
+            if member_frame.rate_limits or member_frame.text is None:
+                return
+            if member_frame.text != text:
+                text, message = member_frame.text, None
+            if member_frame.failure is not None:
+                member_failure = replace(
+                    member_frame.failure, hold_generation=getattr(session.account, "upstream_key_generation", None)
+                )
         # A websocket text frame is one JSON document, including pretty JSON.
         # SSE data-line extraction would discard its unprefixed continuation lines.
         if message is not None and message.responses_interpreted and message.payload is not None:
@@ -2870,6 +2885,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 claimed_terminal_request_states=claimed_terminal_request_states,
                 scheduler=scheduler,
                 clock=clock,
+                member_failure=member_failure,
             )
         except BaseException:
             # Includes CancelledError. A terminal request popped from
@@ -3053,6 +3069,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         claimed_terminal_request_states: list[_WebSocketRequestState],
         scheduler: Scheduler,
         clock: Clock,
+        member_failure: MemberFailure | None = None,
     ) -> None:
         """Dispatch a parsed upstream frame to its pending HTTP bridge request.
 
@@ -3295,6 +3312,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                         allow_precreated_terminal_fallback=True,
                         prefer_draining_requests=anonymous_event_prefers_draining,
                     )
+                if terminal_request_state is not None and member_failure is not None:
+                    # The request the terminal matcher chose owns the member's failure (raw code, deadline).
+                    terminal_request_state.member_failure = member_failure
+                    if member_failure.raw_code is not None:
+                        terminal_request_state.upstream_error_code_override = member_failure.raw_code
                 if terminal_request_state is not None:
                     # Upstream generation ends here; the durable alias, operation,
                     # recovery and circuit-settlement writes below and the

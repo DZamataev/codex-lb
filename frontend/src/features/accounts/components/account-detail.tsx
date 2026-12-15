@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { AccountActions } from "@/features/accounts/components/account-actions";
+import { AccountErrorSummaryPanel } from "./account-error-summary";
 import { AccountSubscriptionInfo } from "./account-subscription-info";
 import { AccountSubscriptionDialog } from "./account-subscription-dialog";
 import { AccountProxyBinding } from "@/features/accounts/components/account-proxy-binding";
@@ -105,11 +106,22 @@ export function AccountDetail({
   }
 
   const aliasLabel = account.alias?.trim() ?? "";
-  const localLabel = aliasLabel || account.displayName || account.email;
-  const labelIsEmail = !aliasLabel && isEmailLabel(localLabel, account.email);
+  const isMember = account.kind === "codex_lb";
+  const memberHost = isMember ? hostOf(account.upstreamBaseUrl) : null;
+  const memberDisplayName =
+    isMember &&
+    account.displayName &&
+    !isPlaceholderMemberDisplayName(account.displayName, account.email)
+      ? account.displayName
+      : "";
+  const localLabel = isMember
+    ? aliasLabel || memberDisplayName || memberHost || account.email
+    : aliasLabel || account.displayName || account.email;
+  const labelIsEmail = !isMember && !aliasLabel && isEmailLabel(localLabel, account.email);
   const compactId = formatCompactAccountId(account.accountId);
-  const emailSubtitle =
-    aliasLabel || (account.displayName && account.displayName !== account.email)
+  const emailSubtitle = isMember
+    ? null
+    : aliasLabel || (account.displayName && account.displayName !== account.email)
       ? account.email
       : null;
   const idSuffix = showAccountId ? ` (${compactId})` : "";
@@ -152,9 +164,18 @@ export function AccountDetail({
             {showAccountId ? ` | ID ${compactId}` : ""}
           </p>
         ) : null}
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          {workspaceLabel} | {formatSlug(account.planType)}{seatLabel}
-        </p>
+        {isMember ? (
+          <p
+            className="mt-0.5 truncate text-xs text-muted-foreground"
+            title={account.upstreamBaseUrl ?? undefined}
+          >
+            {memberHost ?? "—"} | {t("accounts.codexLbMember.upstreamLabel")}
+          </p>
+        ) : (
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {workspaceLabel} | {formatSlug(account.planType)}{seatLabel}
+          </p>
+        )}
       </div>
 
       <AccountSubscriptionInfo expiresOn={account.subscriptionExpiresOn} sellerUrl={account.sellerUrl} />
@@ -180,6 +201,7 @@ export function AccountDetail({
         resetDisabled={usageResetDisabled}
         onReset={onResetUsage}
       />
+      <AccountErrorSummaryPanel accountId={account.accountId} />
       <AccountTokenInfo account={account} />
       <AccountActions
         account={account}
@@ -199,6 +221,23 @@ export function AccountDetail({
       />
     </div>
   );
+}
+
+const MEMBER_PLACEHOLDER_EMAIL_PATTERN = /^codex-lb\+[^@\s]+@[^@\s]+\.invalid$/i;
+
+function isPlaceholderMemberDisplayName(displayName: string, email: string): boolean {
+  const value = displayName.trim();
+  if (!value) return false;
+  return value.toLowerCase() === email.trim().toLowerCase() || MEMBER_PLACEHOLDER_EMAIL_PATTERN.test(value);
+}
+
+function hostOf(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
 }
 
 type AccountNameFieldProps = {

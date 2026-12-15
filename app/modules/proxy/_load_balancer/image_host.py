@@ -9,6 +9,7 @@ from app.core.balancer import (
     TrafficClass,
     select_account,
 )
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.proxy._load_balancer.types import RuntimeState
 
 if TYPE_CHECKING:
@@ -39,18 +40,20 @@ async def has_selectable_account_for_image_host(
         model=model,
         account_ids=account_ids,
     )
-    if not selection_inputs.accounts:
+    # Image requests never reach a codex-lb upstream member.
+    accounts = [account for account in selection_inputs.accounts if not is_codex_lb(account)]
+    if not accounts:
         return False
 
     async with load_balancer._runtime_lock:
         now = load_balancer._clock.time()
         runtime_copy = {
             account.id: _clone_runtime_for_availability(load_balancer._runtime[account.id])
-            for account in selection_inputs.accounts
+            for account in accounts
             if account.id in load_balancer._runtime
         }
         states, _ = load_balancer_module._build_states(
-            accounts=selection_inputs.accounts,
+            accounts=accounts,
             latest_primary=selection_inputs.latest_primary,
             latest_secondary=selection_inputs.latest_secondary,
             latest_monthly=selection_inputs.latest_monthly,

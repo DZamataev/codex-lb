@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
 from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
@@ -39,7 +40,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
     is_upstream_message_too_big_close_code,
 )
-from app.core.clock import Clock
+from app.core.clock import Clock, clock_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
@@ -74,6 +75,7 @@ from app.db.models import (
     Account,
     AccountStatus,  # noqa: F401
 )
+from app.modules.accounts.codex_lb_member import member_backend_base_url
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._load_balancer.overload_backoff import (
     UPSTREAM_OVERLOAD_CODES,
@@ -412,6 +414,16 @@ from app.modules.proxy._service.websocket.helpers import (
 from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
+from app.modules.proxy.codex_lb_errors import (
+    MEMBER_FAILOVER_CODES,
+    MEMBER_HEALTH_CODES,
+    is_member_account,
+    member_failure_for_code,
+    member_failure_of,
+    member_health_code,
+    normalize_member_terminal_payload,
+    record_member_failure,
+)
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -584,11 +596,84 @@ def _settle_background_ack(
     return True, ack_response_id, ack_payload.usage
 
 
+def _account_stream_kwargs(account: Account) -> dict[str, object]:
+    """Account transport options for an attempt: a member goes to its own origin, never chatgpt.com."""
+    if not is_member_account(account):
+        return {"codex_lb_account_id": account.id}
+    return {
+        "codex_lb_account_id": account.id,
+        "base_url": member_backend_base_url(account),
+        "codex_lb_member": True,
+    }
+
+
+async def _member_stream(account: Account, stream: AsyncIterator[str], settlement: Any) -> AsyncIterator[str]:
+    """Carry each member terminal failure to settlement without classifying it a second time.
+
+    The core client classifies member frames once (before SDK rewrite) and attaches the typed
+    ``MemberFailure`` to the yielded ``ParsedSseBlock``; raw SSE strings from test doubles that
+    bypass the core client fall back to normalizing once here.
+    """
+    try:
+        async for block in stream:
+            if isinstance(block, ParsedSseBlock) and block.is_local:
+                yield block
+                continue
+            carried = member_failure_of(block)
+            if carried is not None:
+                settlement.member_upstream_error_code = carried.raw_code
+                settlement.member_failure = dataclass_replace(carried, hold_generation=account.upstream_key_generation)
+                yield block
+                continue
+            parsed = parse_sse_data_json(block)
+            payload = deepcopy(parsed) if parsed is not None else None
+            failure = normalize_member_terminal_payload(payload) if payload is not None else None
+            if payload is None or failure is None:
+                yield block
+                continue
+            settlement.member_upstream_error_code = failure.raw_code
+            settlement.member_failure = dataclass_replace(failure, hold_generation=account.upstream_key_generation)
+            yield format_sse_event(payload)
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+
+async def _handle_member_stream_error(
+    proxy: Any,
+    account: Account,
+    error: UpstreamError,
+    code: str,
+    http_status: int | None,
+) -> ClassifiedFailure | None:
+    """Health for a member failure: a hold instead of error counts or deactivation.
+
+    Returns None when the existing health path applies (overload, rate limit, transient errors).
+    """
+    failure = member_failure_for_code(code, error, http_status)
+    if failure.hold_reason is None and failure.penalizes:
+        return None
+    classified = classify_upstream_failure(
+        error_code=failure.code,
+        error=error,
+        http_status=502 if failure.fails_over else None,
+        phase="first_event",
+    )
+    if failure.hold_reason is not None:
+        await record_member_failure(account, failure, now=clock_for(proxy).time())
+    return classified
+
+
 def _stream_iterator_after_capacity_admission(
     stream: AsyncIterator[str],
+    account: Account | None = None,
+    settlement: Any = None,
 ) -> AsyncIterator[str]:
     """Expose a slow stream once local response-create admission has succeeded."""
     _signal_propagated_capacity_startup_ready()
+    if account is not None and is_member_account(account):
+        return _member_stream(account, stream, settlement).__aiter__()
     return stream.__aiter__()
 
 
@@ -615,7 +700,8 @@ def _should_penalize_stream_error(code: str | None, message: str | None = None) 
     if code is None:
         return False
     should_penalize = (
-        code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
+        code in MEMBER_HEALTH_CODES
+        or code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
         or code in _facade()._TRANSIENT_RETRY_CODES
         or is_upstream_usage_limit_rejection(error_code=code, message=message)
     )
@@ -1090,6 +1176,9 @@ async def _resolve_upstream_route_for_account(
     *,
     operation: str,
 ) -> ResolvedUpstreamRoute | None:
+    if is_member_account(account):
+        # A member is reached directly at its own origin; ChatGPT egress routes never carry its key.
+        return None
     # Outcomes (route / direct-egress None / fail-closed error) are cached
     # verbatim, so a hit can never change the degradation path the resolver
     # chose; errors re-raise with their original reason.
@@ -1125,6 +1214,7 @@ async def _select_account_with_budget_for_stream(proxy: Any, deadline: float, **
         "preferred_account_overrides_single_account_routing",
         "spill_bare_session_on_account_cap",
         "require_unambiguous_account",
+        "allow_codex_lb_members",
     )
     if any(name in kwargs for name in optional_kwargs):
         try:
@@ -1296,6 +1386,13 @@ async def _handle_stream_error(
     predicates, or the HTTP 429 burst-cooldown branch. Callers that want those
     behaviours must pass the positional ``http_status`` instead.
     """
+    if is_member_account(account):
+        member_classified = await _handle_member_stream_error(
+            proxy, account, error, code, http_status if http_status is not None else upstream_http_status
+        )
+        if member_classified is not None:
+            return member_classified
+        code = member_health_code(code)
     classified = classify_upstream_failure(
         error_code=code,
         error=error,
@@ -1428,8 +1525,10 @@ def _should_retry_stream_error(code: str, message: str | None = None) -> bool:
     the same predicate the health write beside it uses, because that sentence
     is the only evidence a status-less, code-less frame carries.
     """
-    return code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES or is_upstream_usage_limit_rejection(
-        error_code=code, message=message
+    return (
+        code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
+        or code in MEMBER_FAILOVER_CODES
+        or is_upstream_usage_limit_rejection(error_code=code, message=message)
     )
 
 

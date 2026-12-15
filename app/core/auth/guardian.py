@@ -23,6 +23,7 @@ from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus
 from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.account_cache import get_account_selection_cache
 
@@ -314,7 +315,8 @@ def _auth_guardian_account_is_stale_eligible(
     now: datetime,
     max_age_seconds: int,
 ) -> bool:
-    if account.status not in _AUTH_GUARDIAN_ELIGIBLE_STATUSES:
+    if account.status not in _AUTH_GUARDIAN_ELIGIBLE_STATUSES or is_codex_lb(account):
+        # A codex-lb member has no ChatGPT token to keep fresh.
         return False
     age = to_utc_naive(now) - to_utc_naive(account.last_refresh)
     return age > timedelta(seconds=max_age_seconds)

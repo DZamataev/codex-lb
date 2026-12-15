@@ -11,6 +11,7 @@ from app.core.clients.http import refresh_http_client
 from app.core.clients.model_fetcher import ModelFetchError, fetch_models_for_plan
 from app.core.config.settings import get_settings
 from app.core.crypto import TokenEncryptor
+from app.core.openai.member_catalog import refresh_member_catalogs
 from app.core.openai.model_registry import (
     UpstreamModel,
     _merge_service_tier_metadata,
@@ -28,6 +29,7 @@ from app.db.models import Account, AccountStatus
 from app.db.session import detach_session_objects, get_background_session
 from app.modules.accounts.auth_manager import AuthManager
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.account_cache import get_account_selection_cache
 
@@ -95,6 +97,7 @@ class ModelRefreshScheduler:
         while not self._stop.is_set():
             await _warm_codex_version_cache()
             await self._refresh_once()
+            await _refresh_member_catalogs()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.interval_seconds)
             except asyncio.TimeoutError:
@@ -174,6 +177,14 @@ class ModelRefreshScheduler:
         return True
 
 
+async def _refresh_member_catalogs() -> None:
+    # Every process, leader or not: member catalogs are process-local and never persisted.
+    try:
+        await refresh_member_catalogs()
+    except Exception:
+        logger.exception("Member catalog refresh failed")
+
+
 async def _persist_registry_state_and_bump() -> None:
     """Persist the leader's registry state, then bump the bus (write-then-bump).
 
@@ -211,7 +222,8 @@ async def _persist_registry_state_and_bump() -> None:
 def _group_by_plan(accounts: list[Account]) -> dict[str, list[Account]]:
     grouped: dict[str, list[Account]] = {}
     for account in accounts:
-        if account.status != AccountStatus.ACTIVE:
+        if account.status != AccountStatus.ACTIVE or is_codex_lb(account):
+            # Members have their own catalogs (member_catalog); their key must never reach the ChatGPT models API.
             continue
         plan_type = account.plan_type
         if not plan_type:

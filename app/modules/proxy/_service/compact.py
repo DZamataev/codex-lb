@@ -50,6 +50,7 @@ from app.core.utils.request_id import ensure_request_id, get_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import wait_on_shared_future
 from app.db.models import Account, AccountStatus, DashboardSettings, StickySessionKind
+from app.modules.accounts.codex_lb_member import member_backend_base_url
 from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyRequestUsageBudget,
@@ -71,6 +72,12 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+from app.modules.proxy.codex_lb_errors import (
+    MEMBER_FAILOVER_CODES,
+    is_member_account,
+    member_failure_of,
+    member_health_error,
+)
 from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
@@ -89,6 +96,7 @@ from app.modules.proxy.load_balancer import (
     AccountSelection,
     effective_account_concurrency_caps,
 )
+from app.modules.proxy.member_ingress import request_allows_codex_lb_members
 from app.modules.proxy.replay_safety import (
     project_responses_input_retaining_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
@@ -236,6 +244,13 @@ def _service_get_settings() -> Any:
 
 def _service_get_settings_cache() -> Any:
     return _service_global_or("get_settings_cache", get_settings_cache)()
+
+
+def _compact_member_kwargs(account: Account) -> dict[str, object]:
+    # A member compacts at its own origin over aiohttp; it never falls back to chatgpt.com.
+    if not is_member_account(account):
+        return {}
+    return {"base_url": member_backend_base_url(account), "codex_lb_member": True}
 
 
 def _service_core_compact_responses() -> _CompactResponses:
@@ -1264,6 +1279,7 @@ class _CompactMixin:
                                         mode=thread_cache_identity_mode,
                                         account_id=target.id,
                                     ),
+                                    **_compact_member_kwargs(target),
                                 },
                             ),
                             timeout=upstream_budget,
@@ -1383,6 +1399,7 @@ class _CompactMixin:
                     lease_kind="response_create",
                     estimated_lease_tokens=estimated_lease_tokens,
                     fallback_on_preferred_account_unavailable=preferred_account_id is None,
+                    allow_codex_lb_members=request_allows_codex_lb_members(payload),
                 )
                 account = selection.account
                 if not account:
@@ -1419,6 +1436,7 @@ class _CompactMixin:
                             lease_kind="response_create",
                             estimated_lease_tokens=estimated_lease_tokens,
                             fallback_on_preferred_account_unavailable=preferred_account_id is None,
+                            allow_codex_lb_members=request_allows_codex_lb_members(payload),
                         )
                         account = selection.account
                     if (
@@ -1549,6 +1567,7 @@ class _CompactMixin:
                                 lease_kind="response_create",
                                 estimated_lease_tokens=estimated_lease_tokens,
                                 fallback_on_preferred_account_unavailable=True,
+                                allow_codex_lb_members=request_allows_codex_lb_members(payload),
                             )
                             account = selection.account
                     if account is not None:
@@ -1810,7 +1829,7 @@ class _CompactMixin:
                                 upstream_error_code=_proxy_response_error_code(exc),
                             )
                             raise compact_continuity_error from exc
-                        if exc.status_code == 401:
+                        if exc.status_code == 401 and not is_member_account(account):
                             if refresh_retry_used:
                                 try:
                                     await record_or_defer_proxy_health(account, exc)
@@ -1999,6 +2018,27 @@ class _CompactMixin:
                             error.code if error else None,
                             error.type if error else None,
                         )
+                        if is_member_account(account) and code in MEMBER_FAILOVER_CODES:
+                            # The member refused before compacting: hold it once and move on unless pinned.
+                            await record_or_defer_stream_health(
+                                account,
+                                member_health_error(
+                                    _upstream_error_from_openai(error), member_failure_of(exc), account
+                                ),
+                                code,
+                            )
+                            if preferred_account_id is not None:
+                                await settle_compact_usage(
+                                    api_key=api_key,
+                                    api_key_reservation=api_key_reservation,
+                                    response=None,
+                                    request_service_tier=request_service_tier,
+                                )
+                                raise
+                            last_exc = exc
+                            excluded_account_ids.add(account.id)
+                            transient_exhausted = True
+                            break
                         if exc.status_code == 500:
                             classified = classify_upstream_failure(
                                 error_code=code,

@@ -693,7 +693,8 @@ def test_latest_by_account_sqlite_closes_direct_connection(tmp_path, monkeypatch
                 credits_unlimited integer,
                 credits_balance real,
                 response_received_at text,
-                reset_at_is_absolute integer
+                reset_at_is_absolute integer,
+                capacity_credits real
             )
             """
         )

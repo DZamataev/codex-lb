@@ -63,6 +63,7 @@ from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
 from app.db.snapshot import clone_row
+from app.modules.accounts.codex_lb_member import is_codex_lb, is_member_held
 from app.modules.proxy._load_balancer import quota_recovery
 from app.modules.proxy._load_balancer.error_rate import (
     ErrorRateWeightingPolicy,
@@ -70,6 +71,13 @@ from app.modules.proxy._load_balancer.error_rate import (
     record_outcome_locked,
 )
 from app.modules.proxy._load_balancer.latency_cohort import apply_latency_cohort_weights
+from app.modules.proxy._load_balancer.members import (
+    account_capacity_credits,
+    drop_uncatalogued_routing,
+    fresh_member_entries,
+    without_ineligible_members,
+    without_uncatalogued_members,
+)
 from app.modules.proxy._load_balancer.model_eligibility import (
     _ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES,
     CatalogOmissionQuotaAdmission,
@@ -314,13 +322,14 @@ def _required_continuity_owner_failure(
     selection_inputs: _SelectionInputs,
     *,
     required_account_id: str,
+    ineligible_account_ids: Collection[str] = (),
 ) -> tuple[str, str] | None:
     if selection_inputs.error_code is not None:
         return None
     eligible_ids = {account.id for account in selection_inputs.effective_continuity_owner_candidates} | {
         account.id for account in selection_inputs.accounts
     }
-    if required_account_id in eligible_ids:
+    if required_account_id in eligible_ids and required_account_id not in ineligible_account_ids:
         return None
     runtime_accounts = (
         selection_inputs.accounts if selection_inputs.runtime_accounts is None else selection_inputs.runtime_accounts
@@ -723,6 +732,7 @@ class LoadBalancer:
         api_key_stream_fair_share_threshold_pct: int = 0,
         routing_tunables: RoutingTunables | None = None,
         dashboard_settings: object | None = None,
+        allow_codex_lb_members: bool = False,
     ) -> AccountSelection:
         if (required_account_is_ownership_constraint or required_continuity_owner) and required_account_id is None:
             raise ValueError("required account ownership flags require required_account_id")
@@ -766,6 +776,8 @@ class LoadBalancer:
                 account_ids=scoped_account_ids,
             )
             apply_local_routing_quarantine(excluded_ids, selection_inputs.accounts)
+            selection_inputs, ineligible_ids = without_ineligible_members(selection_inputs, allow_codex_lb_members)
+            excluded_ids.update(ineligible_ids)
             if require_security_work_authorized:
                 # Ownership scope and routing availability are separate. Even
                 # an already-empty routing pool must have its owner candidates
@@ -863,6 +875,7 @@ class LoadBalancer:
                 failure = _required_continuity_owner_failure(
                     selection_inputs,
                     required_account_id=required_account_id,
+                    ineligible_account_ids=ineligible_ids,
                 )
                 if failure is not None:
                     error_code, error_message = failure
@@ -1279,7 +1292,7 @@ class LoadBalancer:
         )
         cached = await self._selection_inputs_cache.get(cache_key)
         if cached is not None:
-            return _clone_selection_inputs(cached)
+            return drop_uncatalogued_routing(_clone_selection_inputs(cached), model)
 
         load_generation = self._selection_inputs_cache.generation
 
@@ -1310,7 +1323,7 @@ class LoadBalancer:
                 allowed_account_ids = set(account_ids)
                 scoped_accounts = [account for account in scoped_accounts if account.id in allowed_account_ids]
             sticky_mutation_authority_account_ids = frozenset(account.id for account in scoped_accounts)
-            accounts = _selectable_accounts(scoped_accounts)
+            accounts = without_uncatalogued_members(_selectable_accounts(scoped_accounts), model)
             pre_model_filter_accounts = accounts
             model_catalog_omitted_account_ids: frozenset[str] = frozenset()
             applied_service_tier: str | None = None
@@ -1477,6 +1490,7 @@ class LoadBalancer:
                 quota_scoped_account_ids = frozenset(
                     account.id
                     for account in accounts
+                    if not is_codex_lb(account)  # a member keeps its standard quota gating
                     if additional_limit_name is not None
                     or (
                         model_allowed_plans is not None
@@ -1558,6 +1572,7 @@ class LoadBalancer:
         observe_only: bool = False,
         routing_tunables: RoutingTunables | None = None,
         dashboard_settings: object | None = None,
+        allow_codex_lb_members: bool = False,
     ) -> AccountSelection:
         outcome = await run_opportunistic_admission(
             self,
@@ -1579,6 +1594,7 @@ class LoadBalancer:
                 observe_only=observe_only,
                 # C2-3 resilience toggles: from the caller's dashboard snapshot.
                 soft_drain_enabled=resolve_resilience_toggles(dashboard_settings).soft_drain_enabled,
+                allow_codex_lb_members=allow_codex_lb_members,
             ),
         )
         return AccountSelection(
@@ -2385,6 +2401,10 @@ def _state_from_account(
     now = REAL_CLOCK.time() if now is None else now
     tunables = routing_tunables or effective_routing_tunables()
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+    if is_codex_lb(account):
+        primary_entry, secondary_entry, latest_secondary_entry = fresh_member_entries(
+            primary_entry, secondary_entry, latest_secondary_entry, now=now
+        )
     primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     normalized_usage = normalize_usage_inputs(
         account=account,
@@ -2685,8 +2705,8 @@ def _state_from_account(
     long_window_key = "secondary"
     if effective_secondary_entry is not None and effective_secondary_entry.window == "monthly":
         long_window_key = "monthly"
-    capacity_credits = usage_core.capacity_for_plan(account.plan_type, long_window_key) or 0.0
-    if capacity_credits > 0.0 and runtime.leased_tokens > 0:
+    capacity_credits = account_capacity_credits(account, effective_secondary_entry or primary_entry, long_window_key)
+    if capacity_credits and runtime.leased_tokens > 0:
         leased_token_pressure_pct = runtime.leased_tokens * tunables.lease_token_weight / capacity_credits * 100.0
     pressure_pct = inflight_pressure_pct + leased_token_pressure_pct
     effective_used_percent = None if used_percent is None else min(100.0, used_percent + pressure_pct)
@@ -2723,6 +2743,7 @@ def _state_from_account(
         selection_weight_multiplier=error_rate_weight_multiplier(
             runtime, now, policy=ErrorRateWeightingPolicy(enabled=tunables.error_rate_weighting_enabled)
         ),
+        member_held=is_member_held(account, now),
     )
 
 

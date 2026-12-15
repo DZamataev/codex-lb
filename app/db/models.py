@@ -155,6 +155,23 @@ class Account(Base):
         server_default=false(),
         nullable=False,
     )
+    # ``chatgpt`` (OAuth seat) or ``codex_lb`` (another codex-lb as a pool
+    # member; its API key lives in ``access_token_encrypted``). See
+    # app/modules/accounts/codex_lb_member.py.
+    kind: Mapped[str] = mapped_column(
+        String(16),
+        default="chatgpt",
+        server_default=text("'chatgpt'"),
+        nullable=False,
+    )
+    # Member origin ``https://host[:port]``; immutable once created.
+    upstream_base_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Bumped on every member key replace; hold writes compare-and-set on it.
+    upstream_key_generation: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    member_hold_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    member_hold_until: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    member_hold_level: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    member_hold_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
 
     api_key_assignments: Mapped[list["ApiKeyAccountAssignment"]] = relationship(
         "ApiKeyAccountAssignment",
@@ -195,6 +212,8 @@ class UsageHistory(Base):
     credits_has: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     credits_unlimited: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     credits_balance: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Window capacity in credits as reported by a codex-lb member; NULL for ChatGPT rows.
+    capacity_credits: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class AccountUsageRollup(Base):

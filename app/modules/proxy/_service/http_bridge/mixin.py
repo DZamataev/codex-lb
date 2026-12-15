@@ -152,7 +152,10 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.owner_forwarding import _HTTPBridgeOwnerForwardingMixin
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
-from app.modules.proxy._service.http_bridge.proxy_failover import _HTTPBridgePreDispatchFailover
+from app.modules.proxy._service.http_bridge.proxy_failover import (
+    _HTTPBridgePreDispatchFailover,
+    record_member_handshake_failure,
+)
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_quarantined,
 )
@@ -227,6 +230,7 @@ from app.modules.proxy.affinity import (
     _extract_model_class,
     _sticky_key_from_turn_state_header,
 )
+from app.modules.proxy.codex_lb_errors import is_member_account, is_member_failover_error
 from app.modules.proxy.continuity import (
     is_http_bridge_account_neutral_replay,
     resolve_reconnect_preferred_account_id,
@@ -313,6 +317,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        codex_lb_members_allowed: bool = False,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -347,6 +352,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        codex_lb_members_allowed: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -380,6 +386,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        codex_lb_members_allowed: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -652,6 +659,7 @@ class _HTTPBridgeMixin(
                 reusable = (
                     not force_goal_restart_account_reselection
                     and existing is not None
+                    and (codex_lb_members_allowed or not is_member_account(existing.account))
                     and _http_bridge_session_reusable_for_lookup(
                         session=existing,
                         key=key,
@@ -1505,6 +1513,7 @@ class _HTTPBridgeMixin(
                     "exclude_account_ids": exclude_account_ids,
                     "deferred_account_backoff_lifecycle": deferred_account_backoff_lifecycle,
                     "defer_account_health_writes": defer_account_health_writes,
+                    "codex_lb_members_allowed": codex_lb_members_allowed,
                 }
                 try:
                     create_signature = inspect.signature(create_session)
@@ -1523,6 +1532,7 @@ class _HTTPBridgeMixin(
                         "preferred_account_is_continuity_owner",
                         "deferred_account_backoff_lifecycle",
                         "defer_account_health_writes",
+                        "codex_lb_members_allowed",
                     ):
                         if optional_kwarg not in create_signature.parameters:
                             create_kwargs.pop(optional_kwarg, None)
@@ -1648,6 +1658,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        codex_lb_members_allowed: bool = False,
     ) -> "_HTTPBridgeSession":
         request_state = _WebSocketRequestState(
             request_id=f"http_bridge_connect_{uuid4().hex}",
@@ -1660,6 +1671,7 @@ class _HTTPBridgeMixin(
             thread_affinity_last_touch_at=clock_for(self).monotonic(),
             api_key_reservation_last_touch_at=clock_for(self).monotonic(),
             transport=_REQUEST_TRANSPORT_HTTP,
+            codex_lb_members_allowed=codex_lb_members_allowed,
         )
         deadline = (
             request_deadline
@@ -1703,6 +1715,7 @@ class _HTTPBridgeMixin(
                 "lease_kind": "stream",
                 "estimated_lease_tokens": _estimated_lease_tokens_from_request_usage_budget(request_usage_budget),
                 "fallback_on_preferred_account_unavailable": fallback_on_preferred_account_unavailable,
+                "allow_codex_lb_members": request_state.codex_lb_members_allowed,
             }
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
@@ -1777,7 +1790,11 @@ class _HTTPBridgeMixin(
                     ):
                         selected_account_lease = None
                         continue
-                    if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
+                    if (
+                        exc.status_code != 401
+                        or is_member_account(account)
+                        or self._remaining_budget_seconds(deadline) <= 0
+                    ):
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         raise
@@ -2162,6 +2179,7 @@ class _HTTPBridgeMixin(
                     fallback_on_preferred_account_unavailable=not (
                         reuse_lease or hard_close_account_bound or required_preferred_account_id
                     ),
+                    allow_codex_lb_members=request_state.codex_lb_members_allowed,
                 )
             except BaseException:
                 complete_failed_handoff()
@@ -2263,6 +2281,10 @@ class _HTTPBridgeMixin(
                 record_selected_account_takeover(account.id)
                 break
             except ProxyResponseError as exc:
+                if is_member_account(account) and is_member_failover_error(exc):
+                    await record_member_handshake_failure(self, account, exc, request_state)
+                    await abandon_selected_account_retry(account)
+                    continue
                 if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
                     await fail_connect_after_probe()
                     raise _http_bridge_reconnect_connect_failure(exc, required_preferred_account_id) from exc

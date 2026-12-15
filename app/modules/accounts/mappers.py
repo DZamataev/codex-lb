@@ -12,10 +12,18 @@ from app.core.usage.types import UsageTrendBucket, UsageWindowRow
 from app.core.utils.masking import mask_email
 from app.core.utils.time import from_epoch_seconds
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
+from app.modules.accounts.codex_lb_member import (
+    ACCOUNT_KIND_CHATGPT,
+    ACCOUNT_KIND_CODEX_LB,
+    MEMBER_USAGE_FRESH_SECONDS,
+    is_codex_lb,
+    member_hold,
+)
 from app.modules.accounts.schemas import (
     AccountAdditionalQuota,
     AccountAuthStatus,
     AccountLimitWarmupStatus,
+    AccountMemberHold,
     AccountRequestUsage,
     AccountSummary,
     AccountTokenStatus,
@@ -122,7 +130,9 @@ def _account_to_summary(
     # Principals without account write access see the account, its status and
     # quota, but not who it belongs to upstream.
     email = mask_email(account.email) if redact_identity else account.email
-    auth_status = _build_auth_status(account, encryptor) if include_auth else None
+    is_member = is_codex_lb(account)
+    # A member's stored credential is its API key, not an OAuth token set.
+    auth_status = _build_auth_status(account, encryptor) if include_auth and not is_member else None
     effective_primary_usage, effective_secondary_usage = _effective_usage_windows(
         primary_usage,
         secondary_usage,
@@ -179,7 +189,7 @@ def _account_to_summary(
         and long_quota_usage.used_percent is not None
         and float(long_quota_usage.used_percent) < 100.0
     )
-    if usage_core.capacity_for_plan(plan_type, "primary") == 0.0:
+    if not is_member and usage_core.capacity_for_plan(plan_type, "primary") == 0.0:
         primary_window_minutes = (
             effective_primary_usage.window_minutes
             if effective_primary_usage is not None
@@ -220,9 +230,17 @@ def _account_to_summary(
         effective_secondary_usage.window_minutes if effective_secondary_usage is not None else None
     )
     window_minutes_monthly = monthly_usage.window_minutes if monthly_usage is not None else None
-    capacity_primary = usage_core.capacity_for_plan(plan_type, "primary")
-    capacity_secondary = usage_core.capacity_for_plan(plan_type, "secondary")
-    capacity_monthly = usage_core.capacity_for_plan(plan_type, "monthly")
+    if is_member:
+        # Members report their own window capacity with each polled row.
+        capacity_primary = effective_primary_usage.capacity_credits if effective_primary_usage is not None else None
+        capacity_secondary = (
+            effective_secondary_usage.capacity_credits if effective_secondary_usage is not None else None
+        )
+        capacity_monthly = None
+    else:
+        capacity_primary = usage_core.capacity_for_plan(plan_type, "primary")
+        capacity_secondary = usage_core.capacity_for_plan(plan_type, "secondary")
+        capacity_monthly = usage_core.capacity_for_plan(plan_type, "monthly")
     remaining_credits_primary = usage_core.remaining_credits_from_percent(
         primary_used_percent,
         capacity_primary,
@@ -339,6 +357,30 @@ def _account_to_summary(
         is_email_duplicate=is_email_duplicate,
         available_reset_credits=reset_credits_snapshot.available_count if reset_credits_snapshot else 0,
         reset_credit_nearest_expires_at=(reset_credits_snapshot.nearest_expires_at if reset_credits_snapshot else None),
+        kind=ACCOUNT_KIND_CODEX_LB if is_member else ACCOUNT_KIND_CHATGPT,
+        upstream_base_url=account.upstream_base_url if is_member else None,
+        api_key_configured=is_member and bool(_decrypt_token(encryptor, account.access_token_encrypted)),
+        member_hold=_member_hold_summary(account, now_epoch) if is_member else None,
+        member_usage_stale_since=_member_usage_stale_since(usage_refreshed_at, now_epoch) if is_member else None,
+    )
+
+
+def _member_usage_stale_since(recorded_at: datetime | None, now: int) -> datetime | None:
+    if recorded_at is None:
+        return None
+    recorded = recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)
+    return recorded_at if now - recorded.timestamp() > MEMBER_USAGE_FRESH_SECONDS else None
+
+
+def _member_hold_summary(account: Account, now: int) -> AccountMemberHold | None:
+    hold = member_hold(account)
+    if hold is None or not hold.is_active(now):
+        return None
+    return AccountMemberHold(
+        reason=hold.reason.value,
+        level=hold.level,
+        until=from_epoch_seconds(hold.until) if hold.until is not None else None,
+        awaiting_check=hold.awaiting_check(now),
     )
 
 

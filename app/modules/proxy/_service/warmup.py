@@ -29,8 +29,10 @@ from app.core.openai.requests import ResponsesCompactRequest
 from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.db.models import Account, AccountStatus
+from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CHATGPT, require_chatgpt_account
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._service.support import _call_with_supported_optional_kwargs, _request_log_client_fields
+from app.modules.proxy.codex_lb_errors import is_member_account
 from app.modules.proxy.helpers import _header_account_id, _normalize_error_code, _parse_openai_error
 from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
@@ -130,6 +132,7 @@ class _WarmupAccountSnapshot:
     deactivation_reason: str | None
     reset_at: int | None
     blocked_at: int | None
+    kind: str
 
 
 def _is_warmup_usage_eligible(entry: _WarmupUsageSnapshot | None) -> bool:
@@ -154,6 +157,7 @@ def _snapshot_warmup_account(account: Account) -> _WarmupAccountSnapshot:
         deactivation_reason=account.deactivation_reason,
         reset_at=account.reset_at,
         blocked_at=account.blocked_at,
+        kind=getattr(account, "kind", None) or ACCOUNT_KIND_CHATGPT,
     )
 
 
@@ -171,6 +175,7 @@ def _materialize_warmup_account(account: _WarmupAccountSnapshot) -> Account:
         deactivation_reason=account.deactivation_reason,
         reset_at=account.reset_at,
         blocked_at=account.blocked_at,
+        kind=account.kind,
     )
 
 
@@ -191,7 +196,8 @@ class _WarmupMixin:
             all_accounts = await repos.accounts.list_accounts()
             latest_usage = await repos.usage.latest_by_account(window="primary")
             target_accounts = self._resolve_warmup_target_accounts(
-                [_snapshot_warmup_account(account) for account in all_accounts],
+                # Warmup spends ChatGPT usage-window mechanics; codex-lb members never take part.
+                [_snapshot_warmup_account(account) for account in all_accounts if not is_member_account(account)],
                 api_key=api_key,
             )
             latest_usage_snapshots = {
@@ -342,6 +348,8 @@ class _WarmupMixin:
 
         try:
             refresh_timeout = max(1.0, float(with_dashboard_overrides(get_settings()).upstream_connect_timeout_seconds))
+            if is_member_account(live_account):
+                require_chatgpt_account(live_account)
             live_account = await proxy._ensure_fresh_with_budget(live_account, timeout_seconds=refresh_timeout)
             access_token = proxy._encryptor.decrypt(live_account.access_token_encrypted)
             account_header_id = _header_account_id(live_account.chatgpt_account_id)

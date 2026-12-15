@@ -240,4 +240,34 @@ describe("AccountUsagePanel", () => {
     expect(screen.getByText("85%")).toBeInTheDocument();
   });
 
+  it("shows a member's origin, reported capacity, stale usage and hold state", () => {
+    const account = createAccountSummary({
+      accountId: "codex_lb_1",
+      kind: "codex_lb",
+      planType: "codex_lb",
+      upstreamBaseUrl: "https://clb.example.com",
+      usage: { primaryRemainingPercent: null, secondaryRemainingPercent: 83 },
+      windowMinutesPrimary: null,
+      capacityCreditsPrimary: null,
+      capacityCreditsSecondary: 37_800,
+      memberUsageStaleSince: "2025-12-31T23:40:00.000Z",
+      memberHold: { reason: "auth", level: 2, until: "2025-12-31T23:59:00.000Z", awaitingCheck: true },
+    });
+
+    render(<AccountUsagePanel account={account} trends={null} />);
+
+    const info = screen.getByTestId("codex-lb-member-info");
+    expect(info).toHaveTextContent("https://clb.example.com");
+    expect(info).toHaveTextContent("Weekly 37.8K");
+    expect(info).toHaveTextContent(`Usage stale since ${formatDateTimeInline("2025-12-31T23:40:00.000Z")}`);
+    expect(info).toHaveTextContent("API key rejected (level 2) · awaiting check");
+    // A member always shows both windows; the unreported one reads "--".
+    expect(screen.getByText("5h remaining")).toBeInTheDocument();
+    expect(screen.getByText("--")).toBeInTheDocument();
+  });
+
+  it("does not show member details for a ChatGPT account", () => {
+    render(<AccountUsagePanel account={createAccountSummary()} trends={null} />);
+    expect(screen.queryByTestId("codex-lb-member-info")).not.toBeInTheDocument();
+  });
 });

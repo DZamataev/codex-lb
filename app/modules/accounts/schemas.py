@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, List, Literal
 
-from pydantic import AnyUrl, Field, PrivateAttr, TypeAdapter, UrlConstraints, field_validator
+from pydantic import AnyUrl, ConfigDict, Field, PrivateAttr, SecretStr, TypeAdapter, UrlConstraints, field_validator
 
 from app.modules.shared.schemas import DashboardModel
 
@@ -79,6 +79,14 @@ class AccountAdditionalQuota(DashboardModel):
     secondary_window: AccountAdditionalWindow | None = None
 
 
+class AccountMemberHold(DashboardModel):
+    reason: Literal["auth", "no_capacity", "key_limit"]
+    level: int
+    until: datetime | None = None
+    # An auth hold past ``until`` stays until the next successful usage poll.
+    awaiting_check: bool = False
+
+
 class AccountSummary(DashboardModel):
     subscription_expires_on: date | None = None
     seller_url: str | None = None
@@ -131,6 +139,12 @@ class AccountSummary(DashboardModel):
     # otherwise the latest persisted primary usage_history count from /wham/usage.
     available_reset_credits: int = 0
     reset_credit_nearest_expires_at: datetime | None = None
+    kind: Literal["chatgpt", "codex_lb"] = "chatgpt"
+    # codex-lb upstream members only; the API key itself is never returned.
+    upstream_base_url: str | None = None
+    api_key_configured: bool = False
+    member_hold: AccountMemberHold | None = None
+    member_usage_stale_since: datetime | None = None
 
 
 class AccountsResponse(DashboardModel):
@@ -367,3 +381,48 @@ class AccountAliasRequest(DashboardModel):
 class AccountAliasResponse(DashboardModel):
     account_id: str
     alias: str | None = None
+
+
+_ROUTING_POLICY_PATTERN = r"^(normal|burn_first|preserve)$"
+
+
+class CodexLbMemberCreateRequest(DashboardModel):
+    alias: str = Field(min_length=1, max_length=255)
+    base_url: str = Field(min_length=1, max_length=2048)
+    api_key: SecretStr = Field(min_length=1, max_length=4096)
+    # New members start held back until the operator promotes them.
+    routing_policy: str = Field(default="preserve", pattern=_ROUTING_POLICY_PATTERN)
+
+    @field_validator("alias")
+    @classmethod
+    def strip_alias(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("alias must not be blank")
+        return value
+
+
+class CodexLbMemberUpdateRequest(DashboardModel):
+    # The origin is immutable: a body naming ``baseUrl`` is rejected (422).
+    model_config = ConfigDict(extra="forbid")
+
+    alias: str | None = Field(default=None, min_length=1, max_length=255)
+    api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+
+    @field_validator("alias")
+    @classmethod
+    def strip_alias(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("alias must not be blank")
+        return value
+
+
+class CodexLbMemberResponse(DashboardModel):
+    account_id: str
+    alias: str
+    upstream_base_url: str
+    routing_policy: str
+    api_key_configured: bool = True

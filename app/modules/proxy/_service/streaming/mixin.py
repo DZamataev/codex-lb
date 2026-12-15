@@ -263,6 +263,7 @@ from app.modules.proxy._service.observability import (
     _truncate_identifier as _truncate_identifier,
 )
 from app.modules.proxy._service.streaming.helpers import (
+    _account_stream_kwargs,
     _classify_terminal_stream_error_frame,
     _HTTPPhaseLatencies,
     _mark_downstream_stream_cancelled,
@@ -573,7 +574,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 "route_trace": route_trace,
                 "codex_installation_id": account.codex_installation_id,
                 "enforce_openai_sdk_contract": enforce_openai_sdk_contract,
-                "codex_lb_account_id": account.id,
+                **_account_stream_kwargs(account),
                 # Selected subscription Account, independent of optional legacy header.
                 "synthesize_routing_hint": True,
                 "thread_cache_identity": thread_cache_identity,
@@ -589,7 +590,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 optional_kwargs=stream_optional_kwargs,
                 raise_for_status=True,
             )
-            iterator = _facade()._stream_iterator_after_capacity_admission(stream)
+            iterator = _facade()._stream_iterator_after_capacity_admission(stream, account, settlement)
             try:
                 first = await iterator.__anext__()
                 first_observed_at = clock.monotonic()
@@ -1076,7 +1077,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 failure_detail=failure_metadata.failure_detail,
                 failure_exception_type=failure_metadata.failure_exception_type,
                 upstream_status_code=failure_metadata.upstream_status_code,
-                upstream_error_code=failure_metadata.upstream_error_code,
+                upstream_error_code=failure_metadata.upstream_error_code or settlement.member_upstream_error_code,
                 bridge_stage=failure_metadata.bridge_stage,
                 upstream_proxy_route_mode=route_trace.mode or (route.mode if route is not None else None),
                 upstream_proxy_pool_id=route_trace.pool_id or (route.pool_id if route is not None else None),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CODEX_LB
 from app.modules.accounts.schemas import AccountSummary
 from app.modules.fleet.schemas import FleetAccountSummary, FleetWindowSummary
 
@@ -13,6 +14,8 @@ def fleet_account_summary_from_account(
     """Project a dashboard account into the minimal fleet payload."""
 
     usage = account.usage
+    # A codex-lb member's quota is its own card's business, never a fleet projection (operator Q1).
+    show_quota = include_usage and account.kind != ACCOUNT_KIND_CODEX_LB
     if include_usage:
         status = account.status
     elif persisted_status_by_account_id is None:
@@ -26,17 +29,17 @@ def fleet_account_summary_from_account(
         status=status,
         plan_type=account.plan_type,
         primary=FleetWindowSummary(
-            remaining_percent=usage.primary_remaining_percent if include_usage and usage is not None else None,
-            reset_at=account.reset_at_primary if include_usage else None,
-            window_minutes=account.window_minutes_primary if include_usage else None,
+            remaining_percent=usage.primary_remaining_percent if show_quota and usage is not None else None,
+            reset_at=account.reset_at_primary if show_quota else None,
+            window_minutes=account.window_minutes_primary if show_quota else None,
         ),
         secondary=FleetWindowSummary(
-            remaining_percent=usage.secondary_remaining_percent if include_usage and usage is not None else None,
-            reset_at=account.reset_at_secondary if include_usage else None,
-            window_minutes=account.window_minutes_secondary if include_usage else None,
+            remaining_percent=usage.secondary_remaining_percent if show_quota and usage is not None else None,
+            reset_at=account.reset_at_secondary if show_quota else None,
+            window_minutes=account.window_minutes_secondary if show_quota else None,
         ),
         last_refresh_at=account.last_refresh_at if include_usage else None,
-        usage_refreshed_at=account.usage_refreshed_at if include_usage else None,
+        usage_refreshed_at=account.usage_refreshed_at if show_quota else None,
     )
 
 

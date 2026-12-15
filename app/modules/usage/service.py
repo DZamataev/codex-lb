@@ -5,6 +5,8 @@ from datetime import timedelta
 from app.core import usage as usage_core
 from app.core.usage.types import UsageWindowRow
 from app.core.utils.time import utcnow
+from app.db.models import Account
+from app.modules.accounts.codex_lb_member import pool_quota_accounts
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.builders import (
@@ -36,11 +38,11 @@ class UsageService:
 
     async def get_usage_summary(self) -> UsageSummaryResponse:
         now = utcnow()
-        accounts = await self._accounts_repo.list_accounts()
+        accounts = await self._pool_accounts()
 
-        primary_rows_raw = await self._latest_usage_rows("primary")
-        secondary_rows_raw = await self._latest_usage_rows("secondary")
-        monthly_rows_raw = await self._latest_usage_rows("monthly")
+        primary_rows_raw = await self._latest_usage_rows("primary", accounts)
+        secondary_rows_raw = await self._latest_usage_rows("secondary", accounts)
+        monthly_rows_raw = await self._latest_usage_rows("monthly", accounts)
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
             primary_rows_raw,
             secondary_rows_raw,
@@ -67,8 +69,13 @@ class UsageService:
     async def get_usage_history(self, hours: int) -> UsageHistoryResponse:
         now = utcnow()
         since = now - timedelta(hours=hours)
-        accounts = await self._accounts_repo.list_accounts()
-        usage_rows = [row.to_window_row() for row in await self._usage_repo.aggregate_since(since, window="primary")]
+        accounts = await self._pool_accounts()
+        pool_ids = {account.id for account in accounts}
+        usage_rows = [
+            row.to_window_row()
+            for row in await self._usage_repo.aggregate_since(since, window="primary")
+            if row.account_id in pool_ids
+        ]
 
         return build_usage_history_response(
             hours=hours,
@@ -81,9 +88,9 @@ class UsageService:
         window_key = (window or "").lower()
         if window_key not in {"primary", "secondary"}:
             raise ValueError("window must be 'primary' or 'secondary'")
-        accounts = await self._accounts_repo.list_accounts()
-        primary_rows_raw = await self._latest_usage_rows("primary")
-        secondary_rows_raw = await self._latest_usage_rows("secondary")
+        accounts = await self._pool_accounts()
+        primary_rows_raw = await self._latest_usage_rows("primary", accounts)
+        secondary_rows_raw = await self._latest_usage_rows("secondary", accounts)
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
             primary_rows_raw,
             secondary_rows_raw,
@@ -97,6 +104,11 @@ class UsageService:
             accounts=accounts,
         )
 
-    async def _latest_usage_rows(self, window: str) -> list[UsageWindowRow]:
+    async def _pool_accounts(self) -> list[Account]:
+        # Pool usage is ChatGPT-only (operator Q1): a codex-lb member's quota shows on its own card only.
+        return pool_quota_accounts(await self._accounts_repo.list_accounts())
+
+    async def _latest_usage_rows(self, window: str, accounts: list[Account]) -> list[UsageWindowRow]:
+        pool_ids = {account.id for account in accounts}
         latest = await self._usage_repo.latest_by_account(window=window)
-        return [usage_history_to_window_row(entry) for entry in latest.values()]
+        return [usage_history_to_window_row(entry) for entry in latest.values() if entry.account_id in pool_ids]

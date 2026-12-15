@@ -137,6 +137,7 @@ from app.modules.proxy._service.http_bridge.owner_forwarding import (
     _owner_forward_failure_was_pre_dispatch,
 )
 from app.modules.proxy._service.http_bridge.owner_replay import retains_owner_bound_tool_context
+from app.modules.proxy._service.http_bridge.proxy_failover import drain_deferred_member_health
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_local_failure_fence,
     _http_bridge_quarantine_clear_fence,
@@ -1552,8 +1553,11 @@ class _HTTPBridgeStreamingMixin:
                         pending_backoffs = lifecycle.pending_backoffs
                         if lifecycle.settlement_confirmed:
                             await self._drain_deferred_account_error_backoffs(pending_backoffs)
+                            await drain_deferred_member_health(self, lifecycle)
                         elif not lifecycle.settlement_owned and (
-                            pending_backoffs or lifecycle.reservation != api_key_reservation
+                            pending_backoffs
+                            or lifecycle.keyed_stream_health
+                            or lifecycle.reservation != api_key_reservation
                         ):
                             # Session creation can fail before the request is
                             # submitted. Until submit returns, this wrapper owns
@@ -1570,6 +1574,7 @@ class _HTTPBridgeStreamingMixin:
                             else:
                                 lifecycle.settlement_confirmed = True
                                 await self._drain_deferred_account_error_backoffs(pending_backoffs)
+                                await drain_deferred_member_health(self, lifecycle)
                 finally:
                     await _release_http_bridge_unanchored_handoffs_for_request(
                         self,
@@ -1722,6 +1727,7 @@ class _HTTPBridgeStreamingMixin:
             request_state.deferred_account_error_backoffs = lifecycle.pending_backoffs
             request_state.deferred_account_backoff_tracker = deferred_account_backoff_tracker
             request_state.deferred_account_backoff_lifecycle = lifecycle
+            lifecycle.keyed_stream_health = request_state.deferred_keyed_stream_health
             request_state.durable_owner_dead = dead_owner_anchor
             request_state.durable_owner_bound_full_resend = durable_full_resend_requires_bridge_owner
             return request_state, text_data
@@ -3092,6 +3098,7 @@ class _HTTPBridgeStreamingMixin:
                     api_key=api_key,
                     request_model=effective_payload.model,
                     request_service_tier=request_state.requested_service_tier,
+                    codex_lb_members_allowed=request_state.codex_lb_members_allowed,
                     idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
                         affinity=affinity,
                         idle_ttl_seconds=idle_ttl_seconds,
@@ -3571,6 +3578,7 @@ class _HTTPBridgeStreamingMixin:
                             api_key=api_key,
                             request_model=effective_payload.model,
                             request_service_tier=request_state.requested_service_tier,
+                            codex_lb_members_allowed=request_state.codex_lb_members_allowed,
                             idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
                                 affinity=affinity,
                                 idle_ttl_seconds=idle_ttl_seconds,
@@ -4365,6 +4373,7 @@ class _HTTPBridgeStreamingMixin:
                             api_key=api_key,
                             request_model=effective_payload.model,
                             request_service_tier=request_state.requested_service_tier,
+                            codex_lb_members_allowed=request_state.codex_lb_members_allowed,
                             idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
                                 affinity=affinity,
                                 idle_ttl_seconds=idle_ttl_seconds,
@@ -4489,6 +4498,7 @@ class _HTTPBridgeStreamingMixin:
                             previous_response_id=None,
                             gateway_safe_mode=runtime_config.gateway_safe_mode,
                             request_service_tier=request_state.requested_service_tier,
+                            codex_lb_members_allowed=request_state.codex_lb_members_allowed,
                             allow_forward_to_owner=False,
                             forwarded_request=forwarded_request,
                             durable_lookup=None,
@@ -4872,6 +4882,7 @@ class _HTTPBridgeStreamingMixin:
                             api_key=api_key,
                             request_model=retry_payload.model,
                             request_service_tier=request_state.requested_service_tier,
+                            codex_lb_members_allowed=request_state.codex_lb_members_allowed,
                             idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
                                 affinity=affinity,
                                 idle_ttl_seconds=idle_ttl_seconds,

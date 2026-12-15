@@ -369,4 +369,35 @@ describe("AccountActions", () => {
 
     expect(screen.queryByRole("button", { name: /Reset \(/ })).not.toBeInTheDocument();
   });
+  it("hides ChatGPT-only actions for a codex-lb member but keeps the test and routing controls", () => {
+    useAuthStore.setState({ permissions: ADMIN_PERMISSIONS });
+    render(
+      <AccountActions
+        account={createAccountSummary({
+          kind: "codex_lb",
+          status: "deactivated",
+          availableResetCredits: 2,
+        })}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: /Export/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Warmup/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Re-?authenticate/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reset/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Test account/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Delete/ })).toBeInTheDocument();
+    useAuthStore.setState({ permissions: [] });
+  });
 });

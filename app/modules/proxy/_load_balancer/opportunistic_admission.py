@@ -35,6 +35,7 @@ from app.core.balancer import (
 from app.core.clock import Clock, Scheduler
 from app.core.crypto import TokenEncryptor
 from app.db.models import Account, AdditionalUsageHistory, UsageHistory
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.proxy._load_balancer.quota_selection import (
     WeeklyQuotaDiscovery,
     effective_standard_windows,
@@ -204,6 +205,8 @@ class OpportunisticAdmissionRequest:
     # C2-3 resilience toggles: dashboard soft-drain value resolved by the
     # caller's snapshot; None inherits the env alias / default.
     soft_drain_enabled: bool | None = None
+    # The route's member eligibility: admission must judge the pool the request will be routed to.
+    allow_codex_lb_members: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +304,11 @@ async def run_opportunistic_admission(
             service_tier=request.service_tier,
             account_ids=request.account_ids,
         )
+        if not request.allow_codex_lb_members:
+            selection_inputs = selection_inputs.with_weekly_quota(
+                accounts=[account for account in selection_inputs.accounts if not is_codex_lb(account)],
+                weekly_quota=selection_inputs.weekly_quota,
+            )
         if selection_inputs.error_code is not None and not selection_inputs.accounts:
             return selection_inputs, OpportunisticAdmissionOutcome(
                 account=None,

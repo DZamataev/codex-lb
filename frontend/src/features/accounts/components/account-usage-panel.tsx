@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Clock, Flame, RotateCcw } from "lucide-react";
+import { Clock, Flame, Network, RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -224,6 +224,67 @@ function ResetCreditsRow({
   );
 }
 
+const MEMBER_HOLD_REASON_LABELS: Record<string, string> = {
+  auth: "API key rejected",
+  no_capacity: "No capacity upstream",
+  key_limit: "Key limit reached",
+};
+
+/** Origin, reported capacity, data freshness and hold state of a codex-lb upstream member. */
+function CodexLbMemberInfo({ account }: { account: AccountSummary }) {
+  const { t } = useTranslation();
+  const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
+  const hold = account.memberHold ?? null;
+  const capacity = [
+    account.capacityCreditsPrimary != null ? `5h ${formatCompactNumber(account.capacityCreditsPrimary)}` : null,
+    account.capacityCreditsSecondary != null
+      ? `${t("common.quota.weekly")} ${formatCompactNumber(account.capacityCreditsSecondary)}`
+      : null,
+  ].filter((part): part is string => part !== null);
+  const holdLabel = hold
+    ? t(`accounts.codexLbMember.holdReasons.${hold.reason}`, {
+        defaultValue: MEMBER_HOLD_REASON_LABELS[hold.reason] ?? hold.reason,
+      })
+    : null;
+  return (
+    <div className="space-y-1 rounded-md border bg-background/60 px-3 py-2 text-xs" data-testid="codex-lb-member-info">
+      <p className="flex min-w-0 items-center gap-2 font-medium">
+        <Network className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className="truncate">{account.upstreamBaseUrl ?? "--"}</span>
+      </p>
+      <p className="text-muted-foreground">
+        {t("accounts.codexLbMember.capacity", { defaultValue: "Capacity (credits)" })}:{" "}
+        <span className="tabular-nums">{capacity.length > 0 ? capacity.join(" · ") : "--"}</span>
+      </p>
+      {account.memberUsageStaleSince ? (
+        <p className="text-amber-600 dark:text-amber-400">
+          {t("accounts.codexLbMember.usageStale", {
+            defaultValue: "Usage stale since {{time}}",
+            time: formatDateTimeInline(account.memberUsageStaleSince, dateDisplayFormat),
+          })}
+        </p>
+      ) : null}
+      <p className={hold ? "text-red-600 dark:text-red-400" : "text-muted-foreground"}>
+        {t("accounts.codexLbMember.hold", { defaultValue: "Hold" })}:{" "}
+        {hold
+          ? hold.awaitingCheck
+            ? t("accounts.codexLbMember.holdAwaitingCheck", {
+                defaultValue: "{{reason}} (level {{level}}) · awaiting check",
+                reason: holdLabel,
+                level: hold.level,
+              })
+            : t("accounts.codexLbMember.holdUntil", {
+                defaultValue: "{{reason}} (level {{level}}) · until {{time}}",
+                reason: holdLabel,
+                level: hold.level,
+                time: formatDateTimeInline(hold.until ?? null, dateDisplayFormat),
+              })
+          : t("accounts.codexLbMember.noHold", { defaultValue: "none" })}
+      </p>
+    </div>
+  );
+}
+
 /** Remount display state when switching to a different account. */
 export function AccountUsagePanel(props: AccountUsagePanelProps) {
   return <AccountUsagePanelContent key={props.account.accountId} {...props} />;
@@ -251,11 +312,13 @@ function AccountUsagePanelContent({
   const hasPrimaryWindow = account.windowMinutesPrimary != null || primaryState.everKnown;
   const hasSecondaryWindow = account.windowMinutesSecondary != null || secondaryState.everKnown;
   const hasMonthlyWindow = account.windowMinutesMonthly != null || monthlyState.everKnown;
-  const weeklyOnly = !hasPrimaryWindow && hasSecondaryWindow;
+  const isMember = account.kind === "codex_lb";
+  // A member always shows both windows; one it does not report reads "--".
+  const weeklyOnly = !isMember && !hasPrimaryWindow && hasSecondaryWindow;
   const primaryTrendPoints = trends?.primary ?? [];
   const secondaryTrendPoints = trends?.secondary ?? [];
   const secondaryScheduledTrendPoints = trends?.secondaryScheduled ?? [];
-  const monthlyOnly = hasMonthlyWindow && !hasPrimaryWindow && !hasSecondaryWindow;
+  const monthlyOnly = !isMember && hasMonthlyWindow && !hasPrimaryWindow && !hasSecondaryWindow;
   const hasTrends =
     primaryTrendPoints.length > 0 || secondaryTrendPoints.length > 0 || secondaryScheduledTrendPoints.length > 0;
 
@@ -272,6 +335,7 @@ function AccountUsagePanelContent({
           </>
         )}
       </div>
+      {isMember ? <CodexLbMemberInfo account={account} /> : null}
       <ResetCreditsRow
         accountId={account.accountId}
         resetCredits={resetCredits}

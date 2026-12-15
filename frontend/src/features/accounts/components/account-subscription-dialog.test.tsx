@@ -54,4 +54,10 @@ describe("AccountSubscriptionDialog", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
+  it("renders nothing for a codex-lb member", () => {
+    const { container } = render(
+      <AccountSubscriptionDialog account={createAccountSummary({ kind: "codex_lb" })} onSave={vi.fn()} />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
 });

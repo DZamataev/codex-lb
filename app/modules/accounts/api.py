@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response
 
@@ -23,7 +24,9 @@ from app.core.middleware.multipart_content_encoding import raise_for_unsupported
 from app.core.multipart import ACCOUNT_IMPORT_MULTIPART_POLICY, bounded_multipart_form, read_bounded_upload
 from app.core.multipart_fields import required_upload
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.db.models import Account
 from app.dependencies import AccountsContext, get_accounts_context, get_proxy_service_for_app
+from app.modules.accounts.codex_lb_member import ChatGPTCredentialRequired, InvalidMemberBaseUrl, MemberOnHoldError
 from app.modules.accounts.repository import AccountIdentityConflictError
 from app.modules.accounts.schemas import (
     AccountAliasRequest,
@@ -49,6 +52,9 @@ from app.modules.accounts.schemas import (
     AccountUsageResetConsumeRequest,
     AccountUsageResetConsumeResponse,
     AccountUsageResetCreditsResponse,
+    CodexLbMemberCreateRequest,
+    CodexLbMemberResponse,
+    CodexLbMemberUpdateRequest,
 )
 from app.modules.accounts.service import (
     AccountNotProbableError,
@@ -158,6 +164,8 @@ async def get_account_usage_reset_credits(
 ) -> AccountUsageResetCreditsResponse:
     try:
         result = await context.service.get_usage_reset_credits(account_id)
+    except ChatGPTCredentialRequired as exc:
+        raise _member_conflict(exc) from exc
     except AccountUsageResetCreditsUnavailableError as exc:
         raise DashboardConflictError(str(exc), code="account_usage_reset_credits_unavailable") from exc
     except UpstreamProxyRouteError as exc:
@@ -188,6 +196,8 @@ async def consume_account_usage_reset_credit(
             account_id,
             redeem_request_id=payload.redeem_request_id if payload is not None else None,
         )
+    except ChatGPTCredentialRequired as exc:
+        raise _member_conflict(exc) from exc
     except AccountUsageResetConsumeUnavailableError as exc:
         raise DashboardConflictError(str(exc), code="account_usage_reset_consume_unavailable") from exc
     except UpstreamProxyRouteError as exc:
@@ -225,7 +235,10 @@ async def export_account_auth(
     principal: DashboardPrincipal = Depends(require_dashboard_permission(Permission.ACCOUNTS_EXPORT)),
     context: AccountsContext = Depends(get_accounts_context),
 ) -> AccountAuthExportResponse:
-    result = await context.service.export_auth(account_id)
+    try:
+        result = await context.service.export_auth(account_id)
+    except ChatGPTCredentialRequired as exc:
+        raise _member_conflict(exc) from exc
     if not result:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
@@ -277,6 +290,65 @@ async def import_account(
         raise DashboardBadRequestError("Invalid auth.json payload", code="invalid_auth_json") from exc
     except AccountIdentityConflictError as exc:
         raise DashboardConflictError(str(exc), code="duplicate_identity_conflict") from exc
+
+
+@router.post("/codex-lb", response_model=CodexLbMemberResponse)
+async def create_codex_lb_member(
+    request: Request,
+    payload: CodexLbMemberCreateRequest,
+    principal: DashboardPrincipal = Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> CodexLbMemberResponse:
+    try:
+        account = await context.service.create_codex_lb_member(
+            alias=payload.alias,
+            base_url=payload.base_url,
+            api_key=payload.api_key.get_secret_value(),
+            routing_policy=payload.routing_policy,
+            request_host=request.headers.get("host"),
+        )
+    except InvalidMemberBaseUrl as exc:
+        raise DashboardBadRequestError(str(exc), code=exc.code) from exc
+    AuditService.log_async(
+        "account_created",
+        actor_ip=request.client.host if request.client else None,
+        actor=AuditActor.from_principal(principal),
+        target=AuditTarget("account", account.id),
+        details={"account_id": account.id, "kind": account.kind, "host": _member_host(account.upstream_base_url)},
+    )
+    return _member_response(account)
+
+
+@router.put("/{account_id}/codex-lb", response_model=CodexLbMemberResponse)
+async def update_codex_lb_member(
+    request: Request,
+    account_id: str,
+    payload: CodexLbMemberUpdateRequest,
+    principal: DashboardPrincipal = Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> CodexLbMemberResponse:
+    changed_fields = sorted(payload.model_dump(exclude_none=True, by_alias=True))
+    if not changed_fields:
+        raise DashboardBadRequestError("No supported member fields to update", code="empty_account_update")
+    account = await context.service.update_codex_lb_member(
+        account_id,
+        alias=payload.alias,
+        api_key=payload.api_key.get_secret_value() if payload.api_key is not None else None,
+    )
+    if account is None:
+        raise DashboardNotFoundError("codex-lb upstream member not found", code="account_not_found")
+    AuditService.log_async(
+        "account_updated",
+        actor_ip=request.client.host if request.client else None,
+        actor=AuditActor.from_principal(principal),
+        target=AuditTarget("account", account.id),
+        details={
+            "account_id": account.id,
+            "host": _member_host(account.upstream_base_url),
+            "changed_fields": changed_fields,
+        },
+    )
+    return _member_response(account)
 
 
 @router.post("/{account_id}/reactivate", response_model=AccountReactivateResponse)
@@ -339,6 +411,8 @@ async def probe_account(
             result = await context.service.probe_account(account_id, model=requested_model, mode="completion")
         else:
             result = await context.service.probe_account(account_id, model=requested_model)
+    except (ChatGPTCredentialRequired, MemberOnHoldError) as exc:
+        raise _member_conflict(exc) from exc
     except AccountNotProbableError as exc:
         raise DashboardConflictError(str(exc), code="account_not_probable") from exc
     except RefreshError as exc:
@@ -412,11 +486,14 @@ async def set_account_subscription_info(
     _write_access=Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
     context: AccountsContext = Depends(get_accounts_context),
 ) -> AccountSubscriptionInfoResponse:
-    success = await context.service.set_subscription_info(
-        account_id,
-        payload.subscription_expires_on,
-        payload.seller_url,
-    )
+    try:
+        success = await context.service.set_subscription_info(
+            account_id,
+            payload.subscription_expires_on,
+            payload.seller_url,
+        )
+    except ChatGPTCredentialRequired as exc:
+        raise _member_conflict(exc) from exc
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountSubscriptionInfoResponse(
@@ -449,7 +526,10 @@ async def update_account_limit_warmup(
     _write_access=Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
     context: AccountsContext = Depends(get_accounts_context),
 ) -> AccountLimitWarmupUpdateResponse:
-    success = await context.service.set_limit_warmup_enabled(account_id, payload.enabled)
+    try:
+        success = await context.service.set_limit_warmup_enabled(account_id, payload.enabled)
+    except ChatGPTCredentialRequired as exc:
+        raise _member_conflict(exc) from exc
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountLimitWarmupUpdateResponse(
@@ -490,3 +570,20 @@ async def delete_account(
         details={"account_id": account_id, "delete_history": delete_history},
     )
     return AccountDeleteResponse(status="deleted")
+
+
+def _member_conflict(exc: ChatGPTCredentialRequired | MemberOnHoldError) -> DashboardConflictError:
+    return DashboardConflictError(str(exc), code=exc.code)
+
+
+def _member_host(origin: str | None) -> str | None:
+    return urlsplit(origin).hostname if origin else None
+
+
+def _member_response(account: Account) -> CodexLbMemberResponse:
+    return CodexLbMemberResponse(
+        account_id=account.id,
+        alias=account.alias or account.id,
+        upstream_base_url=account.upstream_base_url or "",
+        routing_policy=account.routing_policy,
+    )

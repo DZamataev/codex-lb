@@ -28,6 +28,7 @@ from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, ApiKey, ApiKeyLimit, LimitType, LimitWindow, ModelSource, UsageHistory
 from app.db.session import sqlite_writer_section
 from app.db.sqlite_lock_retry import should_retry_after_sqlite_lock
+from app.modules.accounts.codex_lb_member import CODEX_LB_PLAN_TYPE
 from app.modules.api_keys.last_used_coalescer import ApiKeyLastUsedCoalescer, get_api_key_last_used_coalescer
 from app.modules.api_keys.limit_windows import advance_limit_reset, limit_window_delta, next_limit_reset
 from app.modules.api_keys.repository import (
@@ -401,10 +402,14 @@ def _compute_pooled_credits(
     else:
         requested_account_ids = {a.id for a in all_accounts}
 
+    # Pool quota is ChatGPT-only (operator Q1), even for a key scoped to a member. These rows come
+    # ``load_only(id, plan_type, status)``, so a member is recognized by its fixed plan type.
     account_map = {
         a.id: a
         for a in all_accounts
-        if a.id in requested_account_ids and a.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)
+        if a.id in requested_account_ids
+        and a.plan_type != CODEX_LB_PLAN_TYPE
+        and a.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)
     }
     account_ids = set(account_map)
 

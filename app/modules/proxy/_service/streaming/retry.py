@@ -107,6 +107,12 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+from app.modules.proxy.codex_lb_errors import (
+    MEMBER_FAILOVER_CODES,
+    is_member_account,
+    member_failure_of,
+    member_health_error,
+)
 from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.helpers import (
     _apply_error_metadata,
@@ -127,6 +133,7 @@ from app.modules.proxy.load_balancer import (
     AccountLease,
     AccountSelection,
 )
+from app.modules.proxy.member_ingress import request_allows_codex_lb_members
 from app.modules.proxy.replay_safety import (
     project_responses_input_for_account_neutral_fresh_replay,
     project_responses_input_retaining_prior_output,
@@ -1896,6 +1903,7 @@ class _StreamingRetryMixin:
                                 fallback_on_preferred_account_unavailable=not (
                                     effective_require_preferred_account or file_required_preferred_account
                                 ),
+                                allow_codex_lb_members=request_allows_codex_lb_members(payload),
                             )
                     except ProxyResponseError as exc:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -2948,6 +2956,32 @@ class _StreamingRetryMixin:
                                     error.type if error else None,
                                 )
                                 error_message = error.message if error else None
+                                if is_member_account(account) and code in MEMBER_FAILOVER_CODES:
+                                    # The member refused before running the turn: hold it (once) and
+                                    # move a movable request on; pinned work surfaces the normalized error.
+                                    await _handle_or_defer_keyed_stream_health(
+                                        account,
+                                        member_health_error(
+                                            _upstream_error_from_openai(error), member_failure_of(tex), account
+                                        ),
+                                        code,
+                                    )
+                                    setattr(tex, _STREAM_HEALTH_RECORDED_ATTR, True)
+                                    _move_previsible_account_rejection_from_dispatch_owner(
+                                        account_id=account.id, outcome="codex_lb_member_rejection"
+                                    )
+                                    if (
+                                        require_preferred_account
+                                        or account.id == file_preferred_account_id
+                                        or payload_replay_required_account_id == account.id
+                                        or attempt >= max_attempts - 1
+                                    ):
+                                        raise
+                                    last_transient_exc = tex
+                                    await _release_tracked_stream_lease(current_account_lease)
+                                    current_account_lease = None
+                                    excluded_account_ids.add(account.id)
+                                    break
                                 account_model_retry = await _retry_account_model_rejection(
                                     tex,
                                     account,
@@ -3458,7 +3492,7 @@ class _StreamingRetryMixin:
                         continue
                     await _handle_or_defer_keyed_stream_health(
                         account,
-                        exc.error,
+                        member_health_error(exc.error, settlement.member_failure),
                         exc.code,
                         extra_ordinary_errors=transient_ordinary_retry_errors,
                         extra_capacity_errors=transient_capacity_retry_errors,
@@ -3481,7 +3515,7 @@ class _StreamingRetryMixin:
                         account_id=account.id,
                         outcome="owner_previsible_retryable_failure",
                     )
-                    if exc.code == "token_revoked" and not replay_moved:
+                    if (exc.code == "token_revoked" or exc.code in MEMBER_FAILOVER_CODES) and not replay_moved:
                         replay_moved = _move_previsible_account_rejection_from_dispatch_owner(
                             account_id=account.id,
                             outcome="owner_previsible_permanent_account_rejection",
@@ -3556,7 +3590,7 @@ class _StreamingRetryMixin:
                             raise
                         yield await _render_account_model_rejection(exc, account_id=account.id)
                         return
-                    if exc.status_code == 401:
+                    if exc.status_code == 401 and not is_member_account(account):
                         remaining_budget = proxy._remaining_budget_seconds(deadline)
                         if remaining_budget <= 0:
                             _facade().logger.warning(
@@ -4015,7 +4049,7 @@ class _StreamingRetryMixin:
                                 failure_class=classified["failure_class"],
                                 http_status=retry_exc.status_code,
                             )
-                            if retry_exc.status_code == 401:
+                            if retry_exc.status_code == 401 and not is_member_account(account):
                                 replay_moved = _move_verified_fresh_replay_from_owner(
                                     account_id=account.id,
                                     outcome="owner_post_refresh_auth_rejection",

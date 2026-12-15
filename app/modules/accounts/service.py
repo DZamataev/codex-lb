@@ -50,6 +50,19 @@ from app.db.session import get_background_session
 from app.db.snapshot import clone_row
 from app.modules.accounts.auth_manager import AuthManager, _clean_optional
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
+from app.modules.accounts.codex_lb_member import (
+    ACCOUNT_KIND_CODEX_LB,
+    CODEX_LB_PLAN_TYPE,
+    ChatGPTCredentialRequired,
+    MemberOnHoldError,
+    is_codex_lb,
+    member_hold,
+    member_placeholder_email,
+    new_member_account_id,
+    normalize_member_origin,
+    require_chatgpt_account,
+)
+from app.modules.accounts.codex_lb_usage import without_unknown_member_windows
 from app.modules.accounts.deletion import request_account_deletion_run
 from app.modules.accounts.mappers import build_account_summaries, build_account_usage_trends
 from app.modules.accounts.probe_sender import send_completion_probe
@@ -187,6 +200,10 @@ class AccountsService:
             if self._usage_repo
             else {}
         )
+        # A member window its last poll omitted is unknown on the card, not a 0 % sample.
+        member_ids = {account.id for account in accounts if is_codex_lb(account)}
+        primary_usage = without_unknown_member_windows(primary_usage, member_ids)
+        secondary_usage = without_unknown_member_windows(secondary_usage, member_ids)
         request_usage_rows = await self._repo.list_request_usage_summary_by_account(visible_account_ids)
         limit_warmups_by_account = (
             await self._limit_warmup_repo.latest_by_account(visible_account_ids) if self._limit_warmup_repo else {}
@@ -277,6 +294,7 @@ class AccountsService:
             since=since,
             bucket_seconds=_DETAIL_BUCKET_SECONDS,
             account_id=account_id,
+            skip_unknown_member_windows=is_codex_lb(account),
         )
         trends = build_account_usage_trends(buckets, since_epoch, _DETAIL_BUCKET_SECONDS, bucket_count)
         trend = trends.get(account_id)
@@ -291,6 +309,7 @@ class AccountsService:
         account = await self._get_visible_account(account_id)
         if account is None:
             return None
+        require_chatgpt_account(account)
         if account.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED):
             raise AccountUsageResetCreditsUnavailableError(
                 f"Account is {account.status.value} and cannot fetch usage reset credits",
@@ -386,6 +405,7 @@ class AccountsService:
         account = await self._get_visible_account(account_id)
         if account is None:
             return None
+        require_chatgpt_account(account)
         if account.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED):
             raise AccountUsageResetConsumeUnavailableError(
                 f"Account is {account.status.value} and cannot consume usage reset credits",
@@ -526,6 +546,7 @@ class AccountsService:
         account = await self._get_visible_account(account_id)
         if account is None:
             return None
+        require_chatgpt_account(account)
 
         access_token = self._encryptor.decrypt(account.access_token_encrypted)
         refresh_token = self._encryptor.decrypt(account.refresh_token_encrypted)
@@ -584,7 +605,9 @@ class AccountsService:
         matches = [
             account
             for account in await self._repo.list_accounts()
-            if account.email.strip().lower() == wanted and account.delete_requested_at is None
+            if account.email.strip().lower() == wanted
+            and account.delete_requested_at is None
+            and not is_codex_lb(account)
         ]
         if not matches:
             return None
@@ -814,6 +837,11 @@ class AccountsService:
         return result
 
     async def set_limit_warmup_enabled(self, account_id: str, enabled: bool) -> bool:
+        if enabled:
+            account = await self._get_visible_account(account_id)
+            if account is None:
+                return False
+            require_chatgpt_account(account)
         result = await self._repo.update_limit_warmup_enabled(account_id, enabled)
         if result:
             get_account_selection_cache().invalidate()
@@ -853,6 +881,10 @@ class AccountsService:
         subscription_expires_on: date | None,
         seller_url: str | None,
     ) -> bool:
+        account = await self._get_visible_account(account_id)
+        if account is None:
+            return False
+        require_chatgpt_account(account)
         return await self._repo.update_subscription_info(account_id, subscription_expires_on, seller_url)
 
     async def set_account_alias(self, account_id: str, alias: str | None) -> bool:
@@ -860,6 +892,54 @@ class AccountsService:
         if normalized == "":
             normalized = None
         return await self._repo.update_alias(account_id, normalized)
+
+    async def create_codex_lb_member(
+        self,
+        *,
+        alias: str,
+        base_url: str,
+        api_key: str,
+        routing_policy: str,
+        request_host: str | None,
+    ) -> Account:
+        origin = normalize_member_origin(base_url, request_host=request_host)
+        account_id = new_member_account_id()
+        account = Account(
+            id=account_id,
+            kind=ACCOUNT_KIND_CODEX_LB,
+            upstream_base_url=origin,
+            email=member_placeholder_email(account_id, origin),
+            alias=alias,
+            plan_type=CODEX_LB_PLAN_TYPE,
+            routing_policy=routing_policy,
+            access_token_encrypted=self._encryptor.encrypt(api_key),
+            refresh_token_encrypted=self._encryptor.encrypt(""),
+            id_token_encrypted=self._encryptor.encrypt(""),
+            last_refresh=utcnow(),
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+        )
+        saved = await self._repo.insert_codex_lb_member(account)
+        get_account_selection_cache().invalidate()
+        await propagate_account_routing_change()
+        return saved
+
+    async def update_codex_lb_member(
+        self,
+        account_id: str,
+        *,
+        alias: str | None,
+        api_key: str | None,
+    ) -> Account | None:
+        saved = await self._repo.update_codex_lb_member(
+            account_id,
+            alias=alias,
+            access_token_encrypted=self._encryptor.encrypt(api_key) if api_key is not None else None,
+        )
+        if saved is not None and api_key is not None:
+            get_account_selection_cache().invalidate()
+            await propagate_account_routing_change()
+        return saved
 
     async def probe_account(
         self,
@@ -880,6 +960,12 @@ class AccountsService:
             return None
         if account.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED):
             raise AccountNotProbableError(f"Account is {account.status.value} and cannot be probed")
+        if is_codex_lb(account):
+            if mode != "completion":
+                raise ChatGPTCredentialRequired(account.id)
+            hold = member_hold(account)
+            if hold is not None and hold.is_active(time.time()):
+                raise MemberOnHoldError(account.id, hold)
 
         primary_before, secondary_before = await self._latest_usage_percents(account_id)
         status_before = account.status.value

@@ -72,6 +72,7 @@ class UsageWindowWrite:
     credits_balance: float | None = None
     reset_at_is_absolute: bool | None = None
     response_received_at: datetime | None = None
+    capacity_credits: float | None = None
 
 
 class LiveSnapshotOwnerIdentityRelockError(RuntimeError):
@@ -99,6 +100,7 @@ def _account_snapshot_entries(
             credits_has=window.credits_has,
             credits_unlimited=window.credits_unlimited,
             credits_balance=window.credits_balance,
+            capacity_credits=window.capacity_credits,
             recorded_at=captured_at,
         )
         for window in windows
@@ -364,6 +366,7 @@ def _usage_history_from_sqlite_row(row) -> UsageHistory:
         credits_balance=float(row[11]) if row[11] is not None else None,
         response_received_at=_parse_sqlite_datetime(row[12]) if row[12] is not None else None,
         reset_at_is_absolute=bool(row[13]) if row[13] is not None else None,
+        capacity_credits=float(row[14]) if row[14] is not None else None,
     )
 
 
@@ -406,7 +409,8 @@ def _latest_by_account_sqlite(
     latest_sql = f"""
         select id, account_id, recorded_at, window, used_percent,
                input_tokens, output_tokens, reset_at, window_minutes,
-               credits_has, credits_unlimited, credits_balance, response_received_at, reset_at_is_absolute
+               credits_has, credits_unlimited, credits_balance, response_received_at, reset_at_is_absolute,
+               capacity_credits
         from usage_history
         where account_id = ?
           and {window_clause}
@@ -742,6 +746,7 @@ class UsageRepository:
         credits_has: bool | None = None,
         credits_unlimited: bool | None = None,
         credits_balance: float | None = None,
+        capacity_credits: float | None = None,
     ) -> UsageHistory:
         entry = UsageHistory(
             account_id=account_id,
@@ -754,6 +759,7 @@ class UsageRepository:
             credits_has=credits_has,
             credits_unlimited=credits_unlimited,
             credits_balance=credits_balance,
+            capacity_credits=capacity_credits,
             recorded_at=recorded_at or utcnow(),
         )
         async with sqlite_writer_section():
@@ -1385,6 +1391,7 @@ class UsageRepository:
         bucket_seconds: int = 21600,
         window: str | None = None,
         account_id: str | None = None,
+        skip_unknown_member_windows: bool = False,
     ) -> list[UsageTrendBucket]:
         bind = self._session.get_bind()
         dialect = bind.dialect.name if bind else "sqlite"
@@ -1400,6 +1407,9 @@ class UsageRepository:
             conditions.append(_window_clause(window))
         if account_id:
             conditions.append(UsageHistory.account_id == account_id)
+        if skip_unknown_member_windows:
+            # A codex-lb member's omitted-window markers carry no capacity; they are not samples.
+            conditions.append(UsageHistory.capacity_credits.is_not(None))
 
         window_expr = _normalized_window_expr()
         if dialect == "sqlite":

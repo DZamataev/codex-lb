@@ -37,6 +37,8 @@ from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AccountsRepositoryPort, AuthManager, _clean_optional
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
+from app.modules.accounts.codex_lb_member import is_codex_lb, member_hold
+from app.modules.accounts.codex_lb_usage import refresh_member_usage
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
@@ -755,6 +757,13 @@ class UsageUpdater:
         check_rollover_reset: bool = False,
         allow_rollover_wake: bool = False,
     ) -> AccountRefreshResult:
+        if is_codex_lb(account):
+            # Every refresh entry point lands here: members poll their own origin, never the ChatGPT usage API.
+            member_result = await refresh_member_usage(account.id)
+            return AccountRefreshResult(
+                usage_written=member_result.usage_written,
+                fetch_succeeded=member_result.fetch_succeeded,
+            )
         original_block = _block_marker(account)
         before = await self._reset_baseline(account) if check_rollover_reset or allow_rollover_wake else {}
         access_token = access_token_override or self._encryptor.decrypt(account.access_token_encrypted)
@@ -1687,6 +1696,9 @@ async def capture_reset_credit_baseline(
 
 
 def _quota_recovery_should_bypass_freshness(account: Account, *, latest: UsageHistory | None) -> bool:
+    if (hold := member_hold(account)) is not None and hold.awaiting_check(time.time()):
+        # An expired credential hold waits for exactly this poll to clear it.
+        return True
     if _account_needs_post_reset_refresh(account, latest=latest):
         return True
     if account.status != AccountStatus.QUOTA_EXCEEDED:

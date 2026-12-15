@@ -43,6 +43,7 @@ from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteErr
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountProxyBinding, AccountStatus
 from app.db.session import get_background_session, sqlite_writer_section
+from app.modules.accounts.codex_lb_member import UNSUPPORTED_FOR_MEMBER_CODE, is_codex_lb
 from app.modules.accounts.repository import AccountIdentityConflictError, AccountsRepository
 from app.modules.oauth.repository import (
     OAuthFlowRecord,
@@ -110,6 +111,14 @@ async def _oauth_route(*, account_id: str | None = None) -> ResolvedUpstreamRout
             )
         except UpstreamProxyRouteError as exc:
             raise OAuthError(exc.reason, str(exc), status_code=502) from exc
+
+
+def _codex_lb_member_target_error() -> OAuthError:
+    return OAuthError(
+        UNSUPPORTED_FOR_MEMBER_CODE,
+        "A codex-lb upstream member has no ChatGPT login to re-authenticate; edit its API key instead.",
+        status_code=409,
+    )
 
 
 class ReauthSeatMismatchError(Exception):
@@ -478,6 +487,8 @@ class OauthService:
     async def start_oauth(self, request: OauthStartRequest) -> OauthStartResponse:
         force_method = (request.force_method or "").lower()
         intended_account_id = clean_account_identity_part(request.account_id)
+        if intended_account_id:
+            await self._reject_codex_lb_member_target(intended_account_id)
         if not force_method and not intended_account_id:
             accounts = await self._accounts_repo.list_accounts()
             if accounts:
@@ -1022,6 +1033,8 @@ class OauthService:
         intended = await repo.get_by_id(intended_account_id)
         if intended is None:
             raise ReauthSeatMismatchError(None, account.email)
+        if is_codex_lb(intended):
+            raise _codex_lb_member_target_error()
 
         intended_user_id = intended.chatgpt_user_id
         intended_claims = None
@@ -1073,6 +1086,11 @@ class OauthService:
         if saved is None:
             raise ReauthSeatMismatchError(intended.email, account.email)
         return saved
+
+    async def _reject_codex_lb_member_target(self, account_id: str) -> None:
+        target = await self._accounts_repo.get_by_id(account_id)
+        if target is not None and is_codex_lb(target):
+            raise _codex_lb_member_target_error()
 
     async def _invalidate_account_routing_caches(self) -> None:
         get_account_selection_cache().invalidate()

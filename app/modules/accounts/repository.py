@@ -37,6 +37,7 @@ from app.db.models import (
 )
 from app.db.session import sqlite_writer_section
 from app.db.sqlite_lock_retry import retry_on_sqlite_lock
+from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CODEX_LB, require_chatgpt_account
 from app.modules.accounts.usage_rollup import (
     AccountUsageRollupRepository,
     deduped_usage_aggregate_stmt,
@@ -472,6 +473,8 @@ class AccountsRepository:
         Routine token rotation is a different event with its own path
         (:meth:`rotate_tokens`) and deliberately does not discard evidence.
         """
+        # OAuth/import material never lands on a codex-lb member row.
+        require_chatgpt_account(target)
         _apply_account_updates(target, source)
         await discard_plan_downgrade_observations(self._session, target.id)
 
@@ -1033,6 +1036,68 @@ class AccountsRepository:
             )
             await self._session.commit()
             return result.scalar_one_or_none() is not None
+
+    async def insert_codex_lb_member(self, account: Account) -> Account:
+        """Insert a member row directly; members never take the OAuth slot/merge path."""
+        async with sqlite_writer_section():
+            self._session.add(account)
+            await self._session.commit()
+            await self._session.refresh(account)
+            return account
+
+    async def update_codex_lb_member(
+        self,
+        account_id: str,
+        *,
+        alias: str | None,
+        access_token_encrypted: bytes | None,
+    ) -> Account | None:
+        """Edit a member's name and/or key.
+
+        A new key bumps the key generation, clears any hold and drops the member's usage samples in one
+        transaction; usage writers compare the generation (``lock_member_key_generation``) before storing.
+        """
+        values: dict[str, Any] = {}
+        if alias is not None:
+            values["alias"] = alias
+        if access_token_encrypted is not None:
+            values.update(
+                access_token_encrypted=access_token_encrypted,
+                upstream_key_generation=Account.upstream_key_generation + 1,
+                member_hold_reason=None,
+                member_hold_until=None,
+                member_hold_level=0,
+                member_hold_version=Account.member_hold_version + 1,
+            )
+        async with sqlite_writer_section():
+            if values:
+                updated = await self._session.execute(
+                    update(Account)
+                    .where(
+                        Account.id == account_id,
+                        Account.kind == ACCOUNT_KIND_CODEX_LB,
+                        Account.delete_requested_at.is_(None),
+                    )
+                    .values(**values)
+                    .returning(Account.id)
+                )
+                rotated = access_token_encrypted is not None and updated.scalar_one_or_none() is not None
+                if rotated:
+                    # Samples polled with the old key describe the old key's limits; the new key starts unknown.
+                    await self._session.execute(delete(UsageHistory).where(UsageHistory.account_id == account_id))
+                await self._session.commit()
+                if rotated:
+                    _clear_bulk_history_since_sqlite_cache()
+            result = await self._session.execute(
+                select(Account)
+                .where(
+                    Account.id == account_id,
+                    Account.kind == ACCOUNT_KIND_CODEX_LB,
+                    Account.delete_requested_at.is_(None),
+                )
+                .execution_options(populate_existing=True)
+            )
+            return result.scalar_one_or_none()
 
     async def begin_delete(self, account_id: str, *, delete_history: bool = False) -> bool:
         """Mark an account for background deletion; commits in milliseconds.

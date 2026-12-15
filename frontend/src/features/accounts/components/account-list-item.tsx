@@ -3,6 +3,7 @@ import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
+import { AccountErrorChip } from "./account-error-summary";
 import { AccountSubscriptionInfo } from "./account-subscription-info";
 import { cn } from "@/lib/utils";
 import { isEmailLabel } from "@/components/blur-email";
@@ -48,12 +49,17 @@ export function AccountListItem({
   const status = normalizeStatus(account.status);
   const title = account.displayName || account.email;
   const titleIsEmail = isEmailLabel(title, account.email);
-  const emailSubtitle = account.displayName && account.displayName !== account.email
+  const isMember = account.kind === "codex_lb";
+  // A member's e-mail is a generated placeholder; its host is the useful identity.
+  const emailSubtitle = !isMember && account.displayName && account.displayName !== account.email
     ? account.email
     : null;
   const workspaceLabel = account.chatgptAccountId || account.workspaceLabel || account.workspaceId || t("accounts.detail.unknownWorkspace");
   const seatLabel = account.seatType ? ` | ${formatSlug(account.seatType)}` : "";
-  const slotSubtitle = `${formatSlug(account.planType)} | ${workspaceLabel}${seatLabel}`;
+  const memberHost = isMember ? hostOf(account.upstreamBaseUrl) : null;
+  const slotSubtitle = isMember
+    ? `codex-lb | ${memberHost ?? t("accounts.detail.unknownWorkspace")}`
+    : `${formatSlug(account.planType)} | ${workspaceLabel}${seatLabel}`;
   const idSuffix = showAccountId ? ` | ID ${formatCompactAccountId(account.accountId)}` : "";
   const primaryState = useSmoothPercent(account.usage?.primaryRemainingPercent ?? null);
   const secondaryState = useSmoothPercent(account.usage?.secondaryRemainingPercent ?? null);
@@ -127,6 +133,11 @@ export function AccountListItem({
             {emailSubtitle ? <><span className={blurred ? "privacy-blur" : undefined}>{emailSubtitle}</span> | {slotSubtitle}{idSuffix}</> : <>{slotSubtitle}{idSuffix}</>}
           </p>
         </div>
+        {isMember ? (
+          <Badge variant="outline" className="shrink-0 px-1.5 text-[11px]" title={memberHost ?? undefined}>
+            codex-lb
+          </Badge>
+        ) : null}
         {showRoutingPolicy ? (
           <RoutingPolicyBadge
             policy={account.routingPolicy as AccountRoutingPolicy | undefined}
@@ -139,6 +150,7 @@ export function AccountListItem({
           />
         ) : null}
         <StatusBadge status={status} title={statusEligibilityHint} />
+        <AccountErrorChip accountId={account.accountId} />
       </div>
       <div
         className={cn(
@@ -171,13 +183,22 @@ export function AccountListItem({
     </button>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0 px-2.5 pb-1 text-[10px] text-muted-foreground">
         <AccountSubscriptionInfo compact expiresOn={account.subscriptionExpiresOn} sellerUrl={account.sellerUrl} />
-        <span id={warmupDescriptionId} className="min-w-0 truncate" title={`${warmupLabel} · ${warmupMeta}`}>
-          {warmupLabel} · {warmupMeta}
+        <span id={warmupDescriptionId} className="min-w-0 truncate" title={isMember ? undefined : `${warmupLabel} · ${warmupMeta}`}>
+          {isMember ? null : <>{warmupLabel} · {warmupMeta}</>}
           {statusEligibilityHint ? <span className="sr-only"> · {statusEligibilityHint}</span> : null}
         </span>
       </div>
     </div>
   );
+}
+
+function hostOf(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
 }
 
 function RoutingPolicyBadge({

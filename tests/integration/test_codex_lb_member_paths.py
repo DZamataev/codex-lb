@@ -1,0 +1,613 @@
+"""codex-lb upstream members through the proxy routes: origin, credentials, failover, holds, reuse."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
+from typing import Any
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from sqlalchemy import select
+
+import app.core.clients.proxy as core_proxy_module
+import app.modules.proxy.service as proxy_module
+from app.core.clients.http import lease_http_session
+from app.core.clients.model_fetcher import _parse_upstream_model
+from app.core.config.settings import get_settings
+from app.core.crypto import TokenEncryptor
+from app.core.openai.member_catalog import clear_member_catalogs, store_member_catalog
+from app.core.openai.model_registry import get_model_registry
+from app.core.utils.time import utcnow
+from app.db.models import Account, AccountStatus, RequestLog
+from app.db.session import SessionLocal
+from app.dependencies import get_proxy_service_for_app
+from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CODEX_LB, CODEX_LB_PLAN_TYPE
+from app.modules.proxy.account_cache import get_account_selection_cache, get_routing_availability_cache
+from app.modules.proxy.load_balancer import AccountSelection
+
+pytestmark = pytest.mark.integration
+
+MEMBER_ID = "codex_lb_paths_member"
+MEMBER_KEY = "sk-clb-paths-secret"
+CHATGPT_ID = "chatgpt-paths-seat"
+MODEL = "gpt-5.4"
+_RATE_LIMITS = {"type": "codex.rate_limits", "rate_limits": {"primary": {"used_percent": 99.0, "window_minutes": 300}}}
+
+
+@dataclass
+class _Origin:
+    requests: list[dict[str, str]] = field(default_factory=list)
+    mode: str = "ok"
+    resets_at: int | None = None
+
+
+def _completed(response_id: str) -> dict[str, Any]:
+    return {
+        "type": "response.completed",
+        "response": {
+            "id": response_id,
+            "object": "response",
+            "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        },
+    }
+
+
+def _app(origin: _Origin, name: str) -> web.Application:
+    async def responses(request: web.Request) -> web.StreamResponse:
+        origin.requests.append({**request.headers, ":method": request.method})
+        if origin.mode == "401":
+            return web.json_response({"error": {"code": "invalid_api_key", "message": "Invalid API key"}}, status=401)
+        events: list[dict[str, Any]]
+        if origin.mode == "visible_then_no_accounts":
+            events = [
+                {"type": "response.created", "response": {"id": f"resp_{name}_v", "status": "in_progress"}},
+                {"type": "response.output_text.delta", "delta": "partial", "output_index": 0, "content_index": 0},
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": f"resp_{name}_v",
+                        "status": "failed",
+                        "error": {"code": "no_accounts", "message": "No available accounts"},
+                    },
+                },
+            ]
+        elif origin.mode == "echo_key":
+            events = [
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": f"resp_{name}_echo",
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": f"inner refresh failed for {MEMBER_KEY}"},
+                    },
+                }
+            ]
+        elif origin.mode == "status_only_401_frame":
+            events = [{"type": "error", "status": 401, "error": {"message": "denied"}}]
+        elif origin.mode == "key_limit_429_frame":
+            events = [
+                {
+                    "type": "error",
+                    "status": 429,
+                    "error": {
+                        "code": "rate_limit_exceeded",
+                        "message": "API key credits daily limit exceeded",
+                        "resets_at": origin.resets_at,
+                    },
+                }
+            ]
+        elif origin.mode == "no_accounts":
+            # A status-less terminal: the member's pool had nobody to serve the turn.
+            events = [
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": f"resp_{name}_failed",
+                        "status": "failed",
+                        "error": {"code": "no_accounts", "message": "No available accounts"},
+                    },
+                }
+            ]
+        else:
+            events = [_RATE_LIMITS, _completed(f"resp_{name}")]
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            websocket = web.WebSocketResponse()
+            await websocket.prepare(request)
+            await websocket.receive()
+            for event in events:
+                await websocket.send_str(json.dumps(event))
+            await websocket.close()
+            return websocket
+        await request.read()
+        response = web.StreamResponse(
+            headers={"Content-Type": "text/event-stream", "x-codex-primary-used-percent": "99"}
+        )
+        await response.prepare(request)
+        for event in events:
+            await response.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_route("*", "/backend-api/codex/responses", responses)
+    return app
+
+
+@pytest.fixture
+async def origins(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[_Origin, _Origin, str]]:
+    member, chatgpt = _Origin(), _Origin()
+    member_server = TestServer(_app(member, "member"), host="127.0.0.1")
+    chatgpt_server = TestServer(_app(chatgpt, "chatgpt"), host="127.0.0.1")
+    await member_server.start_server()
+    await chatgpt_server.start_server()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=False) as session:
+
+        def local_lease(existing: aiohttp.ClientSession | None = None) -> AbstractAsyncContextManager[Any]:
+            return lease_http_session(existing or session)
+
+        async def no_oauth_refresh(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("a codex-lb member never triggers a ChatGPT token refresh")
+
+        monkeypatch.setattr(core_proxy_module, "lease_http_session", local_lease)
+        monkeypatch.setattr(core_proxy_module, "discover_native_egress_client", lambda: None)
+        monkeypatch.setattr(get_settings(), "upstream_base_url", str(chatgpt_server.make_url("/backend-api")))
+        monkeypatch.setattr(AuthManager, "_refresh_tokens", no_oauth_refresh)
+        models = [_parse_upstream_model({"slug": MODEL, "available_in_plans": ["plus", "pro"]})]
+        await get_model_registry().update({"plus": models, "pro": models})
+        store_member_catalog(MEMBER_ID, {MODEL})
+        try:
+            yield member, chatgpt, f"http://127.0.0.1:{member_server.port}"
+        finally:
+            clear_member_catalogs()
+            get_routing_availability_cache().reset()
+            await member_server.close()
+            await chatgpt_server.close()
+
+
+async def _seed(member_origin: str, *, with_chatgpt: bool) -> None:
+    encryptor = TokenEncryptor()
+    rows = [
+        Account(
+            id=MEMBER_ID,
+            kind=ACCOUNT_KIND_CODEX_LB,
+            upstream_base_url=member_origin,
+            email="codex-lb+paths@clb.example.com.invalid",
+            plan_type=CODEX_LB_PLAN_TYPE,
+            routing_policy="burn_first",
+            access_token_encrypted=encryptor.encrypt(MEMBER_KEY),
+            refresh_token_encrypted=encryptor.encrypt(""),
+            id_token_encrypted=encryptor.encrypt(""),
+            last_refresh=utcnow(),
+            status=AccountStatus.ACTIVE,
+        )
+    ]
+    if with_chatgpt:
+        rows.append(
+            Account(
+                id=CHATGPT_ID,
+                chatgpt_account_id="ws-chatgpt-paths",
+                email="paths@example.com",
+                plan_type="plus",
+                routing_policy="preserve",
+                access_token_encrypted=encryptor.encrypt("chatgpt-access"),
+                refresh_token_encrypted=encryptor.encrypt("chatgpt-refresh"),
+                id_token_encrypted=encryptor.encrypt("id"),
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+    async with SessionLocal() as session:
+        session.add_all(rows)
+        await session.commit()
+    get_account_selection_cache().invalidate()
+
+
+async def _member_row() -> Account:
+    async with SessionLocal() as session:
+        account = (await session.execute(select(Account).where(Account.id == MEMBER_ID))).scalar_one()
+        session.expunge(account)
+        return account
+
+
+async def _request_logs() -> list[RequestLog]:
+    service_logs = []
+    async with SessionLocal() as session:
+        service_logs = list((await session.execute(select(RequestLog).order_by(RequestLog.id))).scalars())
+    return service_logs
+
+
+def _assert_member_wire(headers: dict[str, str]) -> None:
+    assert headers["Authorization"] == f"Bearer {MEMBER_KEY}"
+    assert "chatgpt-account-id" not in {name.lower() for name in headers}
+
+
+async def _drain(app_instance: Any) -> None:
+    await get_proxy_service_for_app(app_instance).drain_persistence_tasks(timeout_seconds=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "transport"),
+    [
+        ("/backend-api/codex/responses", "http"),
+        ("/backend-api/codex/responses", "websocket"),
+        ("/v1/responses", "http"),
+    ],
+)
+async def test_member_serves_eligible_route_at_its_origin(
+    async_client, app_instance, origins, monkeypatch, path, transport
+):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=False)
+    published: list[object] = []
+    monkeypatch.setattr(core_proxy_module, "publish_live_usage", lambda *a, **k: published.append(a))
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "upstream_stream_transport", transport)
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", path, json=payload) as response:
+        assert response.status_code == 200
+        body = "".join([line async for line in response.aiter_lines()])
+        response_headers = dict(response.headers)
+
+    assert chatgpt.requests == []
+    assert len(member.requests) == 1
+    _assert_member_wire(member.requests[0])
+    assert member.requests[0][":method"] == ("GET" if transport == "websocket" else "POST")
+    assert "response.completed" in body
+    assert "codex.rate_limits" not in body
+    assert response_headers.get("x-codex-primary-used-percent") != "99"
+    assert published == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["401", "no_accounts"])
+async def test_member_failure_holds_member_and_fails_over_once(async_client, app_instance, origins, caplog, mode):
+    member, chatgpt, member_origin = origins
+    caplog.set_level("DEBUG")
+    await _seed(member_origin, with_chatgpt=True)
+    member.mode = mode
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "resp_chatgpt" in body
+    assert len(member.requests) == 1  # the rejected key is never re-sent
+    assert len(chatgpt.requests) == 1
+    held = await _member_row()
+    assert held.status == AccountStatus.ACTIVE  # a hold, never a deactivation
+    assert held.member_hold_reason == ("auth" if mode == "401" else "no_capacity")
+    logs = await _request_logs()
+    member_logs = [log for log in logs if log.account_id == MEMBER_ID]
+    chatgpt_logs = [log for log in logs if log.account_id == CHATGPT_ID]
+    assert [log.status for log in chatgpt_logs] == ["success"]
+    assert len(member_logs) == 1
+    assert member_logs[0].error_code == ("member_auth_rejected" if mode == "401" else "member_no_accounts")
+    assert member_logs[0].upstream_error_code == ("invalid_api_key" if mode == "401" else "no_accounts")
+    assert MEMBER_KEY not in (member_logs[0].error_message or "")
+    assert MEMBER_KEY not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_member_failure_after_visible_output_is_not_retried(async_client, app_instance, origins):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.mode = "visible_then_no_accounts"
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "partial" in body
+    assert "member_no_accounts" in body  # normalized, never the member's own pool code
+    assert '"no_accounts"' not in body
+    assert chatgpt.requests == []  # visible work never moves to another account
+    assert len(member.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_held_member_is_not_selected_after_failure(async_client, app_instance, origins):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.mode = "401"
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    for _ in range(2):
+        async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+            _ = [line async for line in response.aiter_lines()]
+
+    assert len(member.requests) == 1
+    assert len(chatgpt.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_member_compaction_goes_to_member_origin(async_client, app_instance, origins, monkeypatch):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=False)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert chatgpt.requests == []
+    assert len(member.requests) == 1
+    _assert_member_wire(member.requests[0])
+    del response  # the fake origin's compact payload shape is not the subject here
+
+
+@pytest.mark.asyncio
+async def test_file_bearing_request_never_reaches_a_member(async_client, app_instance, origins):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=False)
+    payload = {
+        "model": MODEL,
+        "instructions": "hi",
+        "input": [{"role": "user", "content": [{"type": "input_file", "file_id": "file_abc"}]}],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        _ = [line async for line in response.aiter_lines()]
+
+    assert member.requests == []
+
+
+# --- HTTP bridge reuse ---------------------------------------------------------------------------
+
+
+class _FakeUpstream:
+    closed = False
+
+    async def send_text(self, text: str) -> None:
+        del text
+
+    async def receive(self) -> Any:
+        import asyncio
+
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forwarded", [False, True])
+@pytest.mark.parametrize("reason", ["ineligible", "held"])
+async def test_bridge_never_reuses_member_session_for_ineligible_or_held(
+    async_client, app_instance, origins, monkeypatch, forwarded, reason
+):
+    _member, _chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member_account = await _member_row()
+    async with SessionLocal() as session:
+        chatgpt_account = (await session.execute(select(Account).where(Account.id == CHATGPT_ID))).scalar_one()
+        session.expunge(chatgpt_account)
+    service = get_proxy_service_for_app(app_instance)
+    select_flags: list[bool] = []
+
+    async def fake_select(self, deadline, **kwargs):
+        del self, deadline
+        allowed = kwargs.get("allow_codex_lb_members", False)
+        select_flags.append(allowed)
+        chosen = member_account if allowed and not select_flags[:-1] else chatgpt_account
+        return AccountSelection(account=chosen, error_message=None, error_code=None)
+
+    async def fake_open(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, account, headers, timeout_seconds, request_state
+        return _FakeUpstream()
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open)
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": MODEL, "instructions": "hi", "input": "hi", "prompt_cache_key": "member-bridge-reuse"}
+    )
+    affinity = proxy_module._sticky_key_for_responses_request(
+        payload,
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+        openai_cache_affinity_max_age_seconds=300,
+        sticky_threads_enabled=False,
+        api_key=None,
+    )
+    key = proxy_module._make_http_bridge_session_key(
+        payload, headers={}, affinity=affinity, api_key=None, request_id="req_member_bridge"
+    )
+
+    async def session_for(members_allowed: bool) -> Any:
+        return await service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=affinity,
+            api_key=None,
+            request_model=MODEL,
+            idle_ttl_seconds=120.0,
+            max_sessions=32,
+            forwarded_request=forwarded,
+            codex_lb_members_allowed=members_allowed,
+        )
+
+    first = await session_for(True)
+    assert first.account.id == MEMBER_ID
+    if reason == "held":
+        # The hold lands after the session was set up (another request saw the 401).
+        get_routing_availability_cache().note_member_hold(MEMBER_ID, "auth", 2**31)
+    second = await session_for(reason == "held")
+
+    assert second is not first
+    assert second.account.id == CHATGPT_ID
+    assert len(select_flags) == 2
+    await service._close_http_bridge_session(second)
+    await service._close_http_bridge_session(first)
+
+
+@pytest.mark.asyncio
+async def test_member_websocket_opens_never_touch_the_direct_transport_marker(async_client, app_instance, origins):
+    from app.modules.proxy._service import support as support_module
+
+    member, _chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=False)
+    account = await _member_row()
+    service = get_proxy_service_for_app(app_instance)
+
+    support_module.mark_upstream_websocket_transport_failure()
+    try:
+        upstream = await service._open_upstream_websocket_with_budget(account, {}, timeout_seconds=5)
+        await upstream.close()
+        _assert_member_wire(member.requests[0])
+        assert member.requests[0][":method"] == "GET"
+        assert support_module.upstream_websocket_transport_recently_failed()  # a member success never clears it
+
+        support_module.clear_upstream_websocket_transport_failure()
+        account.upstream_base_url = "http://127.0.0.1:9"  # nothing listens: a transport failure
+        with pytest.raises(proxy_module.ProxyResponseError):
+            await service._open_upstream_websocket_with_budget(account, {}, timeout_seconds=5)
+        assert not support_module.upstream_websocket_transport_recently_failed()  # nor does a failure arm it
+    finally:
+        support_module.clear_upstream_websocket_transport_failure()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+async def test_member_echoed_key_never_reaches_the_client_or_request_log(
+    async_client, app_instance, origins, monkeypatch, caplog, transport
+):
+    member, _chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=False)
+    member.mode = "echo_key"
+    caplog.set_level("DEBUG")
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "upstream_stream_transport", transport)
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "inner refresh failed" in body
+    assert MEMBER_KEY not in body
+    assert MEMBER_KEY not in caplog.text
+    assert all(MEMBER_KEY not in (log.error_message or "") for log in await _request_logs())
+
+
+@pytest.mark.asyncio
+async def test_keyed_member_failover_settles_once_and_holds_after_settlement(
+    async_client, app_instance, origins, monkeypatch
+):
+    import app.modules.proxy.codex_lb_errors as codex_lb_errors_module
+    from app.core.config.settings_cache import get_settings_cache
+    from app.db.models import ApiKeyUsageReservation, DashboardSettings
+    from app.modules.api_keys.repository import ApiKeysRepository
+    from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService, LimitRuleInput
+
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.mode = "401"
+    async with SessionLocal() as session:
+        settings_row = await session.get(DashboardSettings, 1)
+        assert settings_row is not None
+        settings_row.api_key_auth_enabled = True
+        await session.commit()
+        created = await ApiKeysService(ApiKeysRepository(session)).create_key(
+            ApiKeyCreateData(
+                name="member-keyed",
+                allowed_models=None,
+                limits=[LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=1_000_000)],
+            )
+        )
+    await get_settings_cache().invalidate()
+    reservation_states_at_hold: list[list[str]] = []
+    original_apply = codex_lb_errors_module.apply_member_hold
+
+    async def observed_apply(account_id: str, **kwargs: Any) -> Any:
+        async with SessionLocal() as session:
+            rows = (await session.execute(select(ApiKeyUsageReservation))).scalars().all()
+            reservation_states_at_hold.append([row.status for row in rows])
+        return await original_apply(account_id, **kwargs)
+
+    monkeypatch.setattr(codex_lb_errors_module, "apply_member_hold", observed_apply)
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    headers = {"Authorization": f"Bearer {created.key}"}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload, headers=headers) as response:
+        assert response.status_code == 200
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "resp_chatgpt" in body
+    assert len(member.requests) == 1 and len(chatgpt.requests) == 1
+    async with SessionLocal() as session:
+        reservations = (await session.execute(select(ApiKeyUsageReservation))).scalars().all()
+    assert len(reservations) == 1 and reservations[0].status != "reserved"  # settled exactly once
+    # The member's hold was written once, after the reservation had settled.
+    assert reservation_states_at_hold == [[reservations[0].status]]
+    assert (await _member_row()).member_hold_reason == "auth"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+async def test_member_status_bearing_error_frames_hold_with_raw_code_and_deadline(
+    async_client, app_instance, origins, monkeypatch, transport
+):
+    import time
+
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "upstream_stream_transport", transport)
+    deadline = int(time.time()) + 3600
+    member.mode = "key_limit_429_frame"
+    member.resets_at = deadline
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "resp_chatgpt" in body
+    assert len(member.requests) == 1 and len(chatgpt.requests) == 1
+    held = await _member_row()
+    assert held.member_hold_reason == "key_limit"
+    assert held.member_hold_until == deadline
+    member_logs = [log for log in await _request_logs() if log.account_id == MEMBER_ID]
+    assert len(member_logs) == 1
+    assert member_logs[0].error_code == "member_key_limit"
+    assert member_logs[0].upstream_error_code == "rate_limit_exceeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+async def test_member_status_only_401_error_frame_holds_and_fails_over_on_both_transports(
+    async_client, app_instance, origins, monkeypatch, transport
+):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "upstream_stream_transport", transport)
+    member.mode = "status_only_401_frame"
+
+    payload = {"model": MODEL, "instructions": "hi", "input": "hello", "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        body = "".join([line async for line in response.aiter_lines()])
+    await _drain(app_instance)
+
+    assert "resp_chatgpt" in body
+    assert len(member.requests) == 1 and len(chatgpt.requests) == 1
+    held = await _member_row()
+    assert held.member_hold_reason == "auth"
+    member_logs = [log for log in await _request_logs() if log.account_id == MEMBER_ID]
+    assert len(member_logs) == 1
+    assert member_logs[0].error_code == "member_auth_rejected"

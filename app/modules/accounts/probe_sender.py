@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import re
 import time
 from dataclasses import dataclass
@@ -26,9 +27,21 @@ from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import ResponsesRequest
 from app.core.runtime_logging import redact_rendered_log_text
 from app.core.upstream_proxy import UpstreamProxyRouteError, resolve_upstream_route
-from app.core.utils.sse import ParsedSseBlock
+from app.core.utils.sse import ParsedSseBlock, parse_sse_data_json
 from app.db.models import Account
 from app.db.session import get_background_session
+from app.modules.accounts.codex_lb_member import (
+    MemberOnHoldError,
+    is_codex_lb,
+    member_backend_base_url,
+    member_hold,
+)
+from app.modules.proxy.codex_lb_errors import (
+    MemberFailure,
+    member_failure_of,
+    normalize_member_terminal_payload,
+    record_member_failure,
+)
 
 COMPLETION_TIMEOUT_SECONDS = 30.0
 COMPLETION_IDLE_TIMEOUT_SECONDS = 10.0
@@ -65,11 +78,39 @@ def _safe_error(
     return code, message or fallback_message
 
 
+async def _hold_member_after_probe_failure(account: Account, failure: MemberFailure | None) -> None:
+    """A member probe failure places the same initial hold a proxied request would (401 → auth, no_accounts ...)."""
+    if failure is not None:
+        await record_member_failure(account, failure, now=time.time())
+
+
+def _normalized_member_frame_error(block: str) -> tuple[MemberFailure | None, OpenAIError | None]:
+    """Run the original terminal frame (status-only ``error`` frames included) through member normalization."""
+    payload = parse_sse_data_json(block)
+    if payload is None:
+        return None, None
+    payload = copy.deepcopy(payload)
+    failure = normalize_member_terminal_payload(payload)
+    if failure is None:
+        return None, None
+    response = payload.get("response")
+    error = response.get("error") if payload.get("type") == "response.failed" and isinstance(response, dict) else None
+    if error is None:
+        error = payload.get("error")
+    return failure, OpenAIError.model_validate(error) if isinstance(error, dict) else None
+
+
 async def send_completion_probe(
     account: Account, *, access_token: str, model: str, encryptor: TokenEncryptor
 ) -> CompletionProbeResult:
     started = time.monotonic()
     trace = UpstreamProxyRouteTrace()
+    member = is_codex_lb(account)
+    if member:
+        # A direct sender never spends a turn on a held member (its key or capacity is cooling down).
+        hold = member_hold(account)
+        if hold is not None and hold.is_active(time.time()):
+            raise MemberOnHoldError(account.id, hold)
 
     def result(
         outcome: Literal["completed", "failed", "incomplete"],
@@ -87,10 +128,14 @@ async def send_completion_probe(
 
     try:
         async with asyncio.timeout(COMPLETION_TIMEOUT_SECONDS):
-            async with get_background_session() as session:
-                route = await resolve_upstream_route(
-                    session, account_id=account.id, operation="account_probe", scope="account", encryptor=encryptor
-                )
+            if member:
+                # Members go straight to their own origin over aiohttp; ChatGPT egress routes do not apply.
+                route = None
+            else:
+                async with get_background_session() as session:
+                    route = await resolve_upstream_route(
+                        session, account_id=account.id, operation="account_probe", scope="account", encryptor=encryptor
+                    )
             payload = ResponsesRequest.model_validate(
                 {
                     "model": model,
@@ -123,6 +168,8 @@ async def send_completion_probe(
                     max_sse_event_bytes=COMPLETION_MAX_EVENT_BYTES,
                     max_stream_bytes=COMPLETION_MAX_STREAM_BYTES,
                     error_body_max_bytes=COMPLETION_MAX_ERROR_BYTES,
+                    base_url=member_backend_base_url(account) if member else None,
+                    codex_lb_member=member,
                 )
                 stream_bytes = 0
                 async with contextlib.aclosing(stream) as events:
@@ -166,6 +213,14 @@ async def send_completion_probe(
                                 return result(
                                     "failed", "upstream_transport_error", "The account test connection failed."
                                 )
+                            if member:
+                                carried = member_failure_of(block)
+                                if carried is not None:
+                                    await _hold_member_after_probe_failure(account, carried)
+                                else:
+                                    member_failure, member_error = _normalized_member_frame_error(block)
+                                    await _hold_member_after_probe_failure(account, member_failure)
+                                    error = member_error or error
                             code, message = _safe_error(
                                 error,
                                 access_token=access_token,
@@ -178,8 +233,12 @@ async def send_completion_probe(
         # carry a synthetic HTTP status in the exception.
         if trace.http_status is None:
             return result("failed", "upstream_transport_error", "The account test connection failed.")
+        http_error = OpenAIError.model_validate(exc.payload["error"])
+        if member:
+            # Before returning: the caller's immediate usage refresh must already see the hold.
+            await _hold_member_after_probe_failure(account, member_failure_of(exc))
         code, message = _safe_error(
-            OpenAIError.model_validate(exc.payload["error"]),
+            http_error,
             access_token=access_token,
             fallback_code="upstream_http_error",
             fallback_message="Upstream rejected the account test.",

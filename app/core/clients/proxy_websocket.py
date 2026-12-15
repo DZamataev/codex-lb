@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import ssl
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Mapping, NoReturn, Protocol, Sequence, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -51,9 +51,14 @@ from app.core.clients.proxy import (
     ProxyResponseError,
     _is_native_codex_request,
     _is_upstream_edge_challenge,
+    _normalize_member_proxy_error,
     _normalize_non_native_upstream_fingerprint,
     _openai_error_detail,
+    _require_member_direct_transport,
+    _retry_after_seconds_from_header,
+    _safe_retry_after_header,
     filter_inbound_headers,
+    member_redacted_decoded,
 )
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
@@ -658,6 +663,18 @@ class CodexUpstreamWebSocket:
         return self._response_headers.get(name.lower())
 
 
+def _member_redacted_frame_text(text: str, secret: str) -> str:
+    """Redact the member key from a text frame's DECODED JSON strings (escapes cannot hide it), else from the text."""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return text.replace(secret, "[REDACTED]")
+    redacted, changed = member_redacted_decoded(payload, secret)
+    if changed:
+        return json.dumps(redacted, ensure_ascii=True, separators=(",", ":"))
+    return text.replace(secret, "[REDACTED]")
+
+
 class ArchivingUpstreamWebSocket:
     def __init__(
         self,
@@ -670,8 +687,11 @@ class ArchivingUpstreamWebSocket:
         fallback_used: bool | None = None,
         direct_egress: bool = False,
         archive_payloads: bool = True,
+        redact_secret: str | None = None,
     ) -> None:
         self._wrapped = wrapped
+        # A codex-lb member's API key, redacted from every received frame before archive or processing.
+        self._redact_secret = redact_secret
         self._url = url
         self._headers = headers
         self._account_id = account_id
@@ -713,7 +733,25 @@ class ArchivingUpstreamWebSocket:
 
     async def receive(self) -> UpstreamWebSocketMessage:
         message = await self._wrapped.receive()
-        return message
+        secret = self._redact_secret
+        if secret is None:
+            return message
+        if message.kind == "binary":
+            # A codex-lb member speaks JSON text frames only; an opaque binary frame is never archived or relayed.
+            return UpstreamWebSocketMessage(
+                kind="error",
+                error="codex-lb upstream member sent an unexpected binary frame",
+                error_code="upstream_unavailable",
+            )
+        return replace(
+            message,
+            text=_member_redacted_frame_text(message.text, secret) if message.text is not None else None,
+            close_reason=(
+                message.close_reason.replace(secret, "[REDACTED]") if message.close_reason is not None else None
+            ),
+            error=message.error.replace(secret, "[REDACTED]") if message.error is not None else None,
+            payload=None,
+        )
 
     def archive_received(self, message: UpstreamWebSocketMessage) -> None:
         if not self._archive_payloads:
@@ -948,6 +986,13 @@ def _responses_websocket_url(base_url: str) -> str:
     return urlunparse(parsed._replace(scheme=scheme))
 
 
+class _MemberWebSocketConnect(websocket_connect):
+    """A handshake to a codex-lb member: a 3xx is a failure, never followed (it would carry the key)."""
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        return exc
+
+
 async def _connect_upstream_websocket(
     headers: dict[str, str],
     access_token: str,
@@ -960,6 +1005,7 @@ async def _connect_upstream_websocket(
     policy: _UpstreamWebSocketPolicy,
     subprotocols: Sequence[str] = (),
     routing_hint: tuple[str, str | None] | None = None,
+    codex_lb_member: bool = False,
 ) -> UpstreamWebSocket:
     settings = with_dashboard_overrides(get_settings())
     if policy.include_responses_beta:
@@ -1103,7 +1149,7 @@ async def _connect_upstream_websocket(
     ping_timeout = (
         settings.proxy_downstream_websocket_idle_timeout_seconds if policy.enable_direct_ping_timeout else None
     )
-    native_client = discover_native_egress_client()
+    native_client = None if codex_lb_member else discover_native_egress_client()
     if native_client is not None:
         native_headers = dict(upstream_headers)
         if subprotocols:
@@ -1165,7 +1211,7 @@ async def _connect_upstream_websocket(
             optional_kwargs["subprotocols"] = cast(Sequence[Subprotocol], subprotocols)
         if urlparse(url).scheme == "wss":
             optional_kwargs["ssl"] = _shared_system_ssl_context()
-        response = await websocket_connect(
+        response = await (_MemberWebSocketConnect if codex_lb_member else websocket_connect)(
             url,
             origin=origin,
             additional_headers=upstream_headers or None,
@@ -1189,6 +1235,8 @@ async def _connect_upstream_websocket(
         ) from exc
     except InvalidStatus as exc:
         response = exc.response
+        retry_after_header = _safe_retry_after_header(response.headers)
+        retry_after_seconds = _retry_after_seconds_from_header(retry_after_header)
         is_edge_challenge = _is_upstream_edge_challenge(
             response.status_code,
             headers=response.headers,
@@ -1204,7 +1252,13 @@ async def _connect_upstream_websocket(
         else:
             status_code = response.status_code
             message = response.reason_phrase or f"Upstream websocket error: HTTP {status_code}"
-            payload = _handshake_error_payload(status_code, message, response.headers, response.body)
+            payload = _handshake_error_payload(
+                status_code,
+                message,
+                response.headers,
+                response.body,
+                redact_secret=access_token if codex_lb_member else None,
+            )
         raise ProxyResponseError(
             status_code,
             payload,
@@ -1221,6 +1275,8 @@ async def _connect_upstream_websocket(
             failure_detail=(
                 UPSTREAM_WEBSOCKET_TRANSPORT_FAILURE_DETAIL if status_code >= 500 or is_edge_challenge else None
             ),
+            retry_after_seconds=retry_after_seconds,
+            retry_after_header=retry_after_header,
         ) from exc
     except InvalidProxy as exc:
         # str(exc) embeds the full proxy URL including userinfo; the URL is
@@ -1281,6 +1337,7 @@ async def _connect_upstream_websocket(
         account_id=account_id,
         direct_egress=allow_direct_egress,
         archive_payloads=policy.archive_payloads,
+        redact_secret=access_token if codex_lb_member else None,
     )
 
 
@@ -1336,20 +1393,33 @@ async def connect_responses_websocket(
     codex_client: CodexClient | None = None,
     allow_direct_egress: bool = False,
     routing_hint: tuple[str, str | None] | None = None,
+    codex_lb_member: bool = False,
 ) -> UpstreamWebSocket:
     settings = get_settings()
+    if codex_lb_member:
+        _require_member_direct_transport(base_url, route)
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
-    return await _connect_upstream_websocket(
-        headers,
-        access_token,
-        account_id,
-        url=_responses_websocket_url(upstream_base),
-        route=route,
-        codex_client=codex_client,
-        allow_direct_egress=allow_direct_egress,
-        policy=_RESPONSES_WEBSOCKET_POLICY,
-        routing_hint=routing_hint,
-    )
+    try:
+        return await _connect_upstream_websocket(
+            headers,
+            access_token,
+            account_id,
+            url=_responses_websocket_url(upstream_base),
+            route=route,
+            codex_client=codex_client,
+            allow_direct_egress=allow_direct_egress,
+            policy=_RESPONSES_WEBSOCKET_POLICY,
+            routing_hint=routing_hint,
+            codex_lb_member=codex_lb_member,
+        )
+    except ProxyResponseError as exc:
+        if not codex_lb_member:
+            raise
+        member_exc = _normalize_member_proxy_error(exc, access_token)
+        if member_exc.failure_detail == UPSTREAM_WEBSOCKET_TRANSPORT_FAILURE_DETAIL:
+            # A member's socket failure is not evidence about the ChatGPT websocket upstream (no 426 marker).
+            member_exc.failure_detail = "codex_lb_member_transport_error"
+        raise member_exc from exc
 
 
 async def connect_live_websocket(
@@ -1435,10 +1505,14 @@ def _handshake_error_payload(
     message: str,
     headers: Headers | None = None,
     body: bytes | bytearray | None = None,
+    *,
+    redact_secret: str | None = None,
 ) -> OpenAIErrorEnvelope:
-    parsed = _try_parse_handshake_error_payload(headers, body)
+    parsed = _try_parse_handshake_error_payload(headers, body, redact_secret=redact_secret)
     if parsed is not None:
-        return parsed
+        return cast(OpenAIErrorEnvelope, member_redacted_decoded(parsed, redact_secret)[0]) if redact_secret else parsed
+    if redact_secret:
+        message = message.replace(redact_secret, "[REDACTED]")
     if status_code == 401:
         return openai_error("invalid_api_key", message, error_type="authentication_error")
     if status_code == 429:
@@ -1453,6 +1527,8 @@ def _handshake_error_payload(
 def _try_parse_handshake_error_payload(
     headers: Headers | None,
     body: bytes | bytearray | None,
+    *,
+    redact_secret: str | None = None,
 ) -> OpenAIErrorEnvelope | None:
     if not body:
         return None
@@ -1468,6 +1544,9 @@ def _try_parse_handshake_error_payload(
         payload = json.loads(body.decode("utf-8", errors="replace"))
     except json.JSONDecodeError:
         return None
+
+    if redact_secret:
+        payload = member_redacted_decoded(payload, redact_secret)[0]
 
     error = parse_error_payload(payload)
     if error is None:

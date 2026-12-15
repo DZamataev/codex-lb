@@ -12,6 +12,9 @@ import {
   AccountLimitWarmupUpdateResponseSchema,
   AccountUpdateRequestSchema,
   AccountsResponseSchema,
+  CodexLbMemberCreateRequestSchema,
+  CodexLbMemberResponseSchema,
+  CodexLbMemberUpdateRequestSchema,
   AccountRoutingPolicyUpdateRequestSchema,
   AccountRoutingPolicyUpdateResponseSchema,
   AccountUsageResetConsumeRequestSchema,
@@ -36,6 +39,8 @@ import type {
   AccountSubscriptionInfoRequest,
   AccountRoutingPolicy,
   AccountUsageResetConsumeRequest,
+  CodexLbMemberCreateRequest,
+  CodexLbMemberUpdateRequest,
 } from "@/features/accounts/schemas";
 
 const ACCOUNTS_BASE_PATH = "/api/accounts";
@@ -55,6 +60,20 @@ export function importAccount(file: File) {
   return post(`${ACCOUNTS_BASE_PATH}/import`, AccountImportResponseSchema, {
     body: formData,
   });
+}
+
+export function createCodexLbMember(payload: CodexLbMemberCreateRequest) {
+  return post(`${ACCOUNTS_BASE_PATH}/codex-lb`, CodexLbMemberResponseSchema, {
+    body: CodexLbMemberCreateRequestSchema.parse(payload),
+  });
+}
+
+export function updateCodexLbMember(accountId: string, payload: CodexLbMemberUpdateRequest) {
+  return put(
+    `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/codex-lb`,
+    CodexLbMemberResponseSchema,
+    { body: CodexLbMemberUpdateRequestSchema.parse(payload) },
+  );
 }
 
 export function pauseAccount(accountId: string) {

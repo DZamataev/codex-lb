@@ -38,6 +38,7 @@ from app.core.utils.shared_future import wait_on_shared_future
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountProxyBinding, AccountStatus
 from app.db.session import get_background_session
+from app.modules.accounts.codex_lb_member import is_codex_lb
 from app.modules.accounts.refresh_claims import RefreshClaimCoordinatorPort, get_refresh_claim_coordinator
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
 from app.modules.proxy.account_eligibility import account_access_token_expires_at
@@ -332,6 +333,9 @@ class AuthManager:
         self._refresh_claims = refresh_claims
 
     async def ensure_fresh(self, account: Account, *, force: bool = False) -> Account:
+        if is_codex_lb(account):
+            # A member authenticates with its API key; there is no ChatGPT token to refresh.
+            return account
         if force or (account.status != AccountStatus.REAUTH_REQUIRED and should_refresh(account.last_refresh)):
             ordinary_active_preflight = not force and account.status == AccountStatus.ACTIVE
             try:
@@ -414,6 +418,8 @@ class AuthManager:
         return value
 
     async def refresh_account(self, account: Account) -> Account:
+        if is_codex_lb(account):
+            return account
         claims = self._refresh_claims if self._refresh_claims is not None else get_refresh_claim_coordinator()
         if claims is None:
             requested_fingerprint = _refresh_token_material_fingerprint(

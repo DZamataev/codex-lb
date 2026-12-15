@@ -343,6 +343,7 @@ from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _sticky_key_from_session_header,  # noqa: F401
 )
+from app.modules.proxy.codex_lb_errors import MEMBER_FAILOVER_CODES, member_health_error
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -711,6 +712,8 @@ async def _record_or_defer_websocket_accepted_replay_health(
     terminal is never finalized on this surface, so a later terminal belongs to
     the replacement attempt and earns its own penalty.
     """
+    # A member's key-limit deadline rides on this attempt's own record.
+    error = member_health_error(error, request_state.member_failure, account)
     if request_state.api_key_reservation is not None:
         request_state.deferred_keyed_stream_health.append(
             _DeferredKeyedStreamHealthPenalty(
@@ -1381,7 +1384,8 @@ def _websocket_transparent_replay_error_code(error_code: str, error_message: str
     the account's health write records -- gets the same answer for both forms
     upstream chooses between.
     """
-    if error_code in _facade()._WEBSOCKET_TRANSPARENT_REPLAY_ERROR_CODES:
+    if error_code in _facade()._WEBSOCKET_TRANSPARENT_REPLAY_ERROR_CODES or error_code in MEMBER_FAILOVER_CODES:
+        # A codex-lb member's refusal (key, capacity, model) produced nothing; the turn may move like a quota one.
         return error_code
     if is_upstream_usage_limit_rejection(error_code=error_code, message=error_message):
         return USAGE_LIMIT_REACHED

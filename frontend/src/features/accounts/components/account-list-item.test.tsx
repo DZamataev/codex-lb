@@ -324,4 +324,22 @@ describe("AccountListItem", () => {
 
     expect(screen.queryByText("3")).not.toBeInTheDocument();
   });
+  it("marks a codex-lb upstream member with a badge and its host", () => {
+    const account = createAccountSummary({
+      accountId: "codex_lb_1",
+      chatgptAccountId: null,
+      planType: "codex_lb",
+      kind: "codex_lb",
+      upstreamBaseUrl: "https://clb.example.com",
+      displayName: "clb",
+      alias: "clb",
+      email: "codex-lb+1@clb.example.com.invalid",
+    });
+
+    render(<AccountListItem account={account} selected={false} onSelect={vi.fn()} />);
+
+    expect(screen.getByText("codex-lb")).toBeInTheDocument();
+    expect(screen.getByText(/codex-lb \| clb\.example\.com/)).toBeInTheDocument();
+    expect(screen.queryByText(/Warm-up off/)).not.toBeInTheDocument();
+  });
 });

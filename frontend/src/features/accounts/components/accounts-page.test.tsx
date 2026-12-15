@@ -23,6 +23,13 @@ vi.mock("@/features/accounts/hooks/use-accounts", () => ({
   })),
 }));
 
+vi.mock("@/features/accounts/hooks/use-codex-lb-members", () => {
+  const idleMutation = { isPending: false, error: null, reset: vi.fn(), mutateAsync: vi.fn() };
+  return {
+    useCodexLbMemberMutations: () => ({ createMemberMutation: idleMutation, updateMemberMutation: idleMutation }),
+  };
+});
+
 vi.mock("@/features/accounts/hooks/use-oauth", () => ({
   useOauth: vi.fn(() => ({
     state: {

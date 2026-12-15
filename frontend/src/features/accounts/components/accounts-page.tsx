@@ -1,8 +1,10 @@
 import { Suspense, lazy, useCallback, useMemo, useState } from "react";
+import { Network, Pencil } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
 
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { Button } from "@/components/ui/button";
 import { AlertMessage } from "@/components/alert-message";
 import { LoadingOverlay } from "@/components/layout/loading-overlay";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -16,6 +18,11 @@ import { ImportDialog } from "@/features/accounts/components/import-dialog";
 import { RedeemAllResetCreditsDialog } from "@/features/accounts/components/redeem-all-reset-credits-dialog";
 import { ResetCreditConfirmDialog } from "@/features/accounts/components/reset-credit-confirm-dialog";
 import { AuthExportDialog } from "@/features/accounts/components/auth-export-dialog";
+import {
+  AddCodexLbMemberDialog,
+  type CodexLbMemberDialogTarget,
+} from "@/features/accounts/components/add-codex-lb-member-dialog";
+import { useCodexLbMemberMutations } from "@/features/accounts/hooks/use-codex-lb-members";
 import {
   useAccounts,
   useAccountUsageResetCredits,
@@ -89,6 +96,7 @@ export function AccountsPage() {
     enabled: canReadUpstreamProxy,
   });
   const oauth = useOauth();
+  const { createMemberMutation, updateMemberMutation } = useCodexLbMemberMutations();
 
   const importDialog = useDialogState();
   const oauthDialog = useDialogState();
@@ -99,6 +107,7 @@ export function AccountsPage() {
   const usageResetDialog = useDialogState<string>();
   const probeDialog = useDialogState<string>();
   const exportDialog = useDialogState<AccountAuthExportResponse>();
+  const memberDialog = useDialogState<{ member: CodexLbMemberDialogTarget | null }>();
   const [deleteHistory, setDeleteHistory] = useState(false);
 
   const accounts = useMemo(
@@ -146,7 +155,11 @@ export function AccountsPage() {
         : null,
     [accounts, resolvedSelectedAccountId],
   );
-  const resetCreditsQuery = useAccountUsageResetCredits(selectedAccount?.accountId ?? null);
+  const selectedIsMember = selectedAccount?.kind === "codex_lb";
+  // Members have no ChatGPT reset credits; the endpoint answers 409 for them.
+  const resetCreditsQuery = useAccountUsageResetCredits(
+    selectedAccount && !selectedIsMember ? selectedAccount.accountId : null,
+  );
 
   const mutationBusy =
     importMutation.isPending ||
@@ -162,7 +175,9 @@ export function AccountsPage() {
     exportAuthMutation.isPending ||
     updateMutation.isPending ||
     accountBindingMutation.isPending ||
-    testEndpointMutation.isPending;
+    testEndpointMutation.isPending ||
+    createMemberMutation.isPending ||
+    updateMemberMutation.isPending;
 
   const mutationError =
     getErrorMessageOrNull(importMutation.error) ||
@@ -184,11 +199,51 @@ export function AccountsPage() {
   return (
     <div className="animate-fade-in-up space-y-6">
       {/* Page header */}
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{t("accounts.page.title")}</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {t("accounts.page.subtitle")}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t("accounts.page.title")}</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t("accounts.page.subtitle")}
+          </p>
+        </div>
+        {canWrite ? (
+          <div className="flex flex-wrap gap-2">
+            {selectedAccount && selectedIsMember ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="gap-1.5"
+                onClick={() => {
+                  updateMemberMutation.reset();
+                  memberDialog.show({
+                    member: {
+                      accountId: selectedAccount.accountId,
+                      alias: selectedAccount.alias ?? selectedAccount.displayName,
+                      upstreamBaseUrl: selectedAccount.upstreamBaseUrl ?? "",
+                    },
+                  });
+                }}
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                {t("accounts.codexLbMember.editAction", { defaultValue: "Edit codex-lb upstream" })}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="gap-1.5"
+              onClick={() => {
+                createMemberMutation.reset();
+                memberDialog.show({ member: null });
+              }}
+            >
+              <Network className="h-3.5 w-3.5" aria-hidden="true" />
+              {t("accounts.codexLbMember.addAction", { defaultValue: "Add codex-lb upstream" })}
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {settingsQuery.data ? (
@@ -342,6 +397,21 @@ export function AccountsPage() {
           onReset={oauth.reset}
         />
       </Suspense>
+
+      <AddCodexLbMemberDialog
+        open={memberDialog.open}
+        busy={createMemberMutation.isPending || updateMemberMutation.isPending}
+        error={
+          getErrorMessageOrNull(memberDialog.data?.member ? updateMemberMutation.error : createMemberMutation.error)
+        }
+        member={memberDialog.data?.member ?? null}
+        onOpenChange={memberDialog.onOpenChange}
+        onCreate={async (payload) => {
+          const created = await createMemberMutation.mutateAsync(payload);
+          handleSelectAccount(created.accountId);
+        }}
+        onUpdate={(accountId, payload) => updateMemberMutation.mutateAsync({ accountId, payload })}
+      />
 
       <AuthExportDialog
         open={exportDialog.open}
