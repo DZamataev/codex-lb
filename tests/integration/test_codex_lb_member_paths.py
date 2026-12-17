@@ -847,9 +847,6 @@ async def _live_member_bridge(async_client, origins, monkeypatch, headers) -> tu
     monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
     settings = await proxy_module.get_settings_cache().get()
     monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
-    # Bridge reuse checks the owner's plan against the registry; list the member plan so its session stays live.
-    models = [_parse_upstream_model({"slug": MODEL, "available_in_plans": ["plus", "pro", CODEX_LB_PLAN_TYPE]})]
-    await get_model_registry().update({"plus": models, "pro": models, CODEX_LB_PLAN_TYPE: models})
     payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}], "stream": True}
     response = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
     assert "resp_member_1" in response.text, response.text
@@ -931,9 +928,6 @@ async def test_member_refusal_never_leaves_security_or_client_anchor_scope(
     settings = await proxy_module.get_settings_cache().get()
     policy = "always_websocket" if transport == "bridge" else "always_http"
     monkeypatch.setattr(settings, "http_downstream_transport_policy", policy)
-    # A live member session (see ``_live_member_bridge``) so the client's anchor can reach the member.
-    models = [_parse_upstream_model({"slug": MODEL, "available_in_plans": ["plus", "pro", CODEX_LB_PLAN_TYPE]})]
-    await get_model_registry().update({"plus": models, "pro": models, CODEX_LB_PLAN_TYPE: models})
     payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "x"}], "stream": True}
     response = await async_client.post("/backend-api/codex/responses", headers=dict(_CODEX_HEADERS), json=payload)
     assert "resp_member" in response.text, response.text
@@ -985,3 +979,27 @@ async def test_member_refusal_never_leaves_security_or_client_anchor_scope(
     assert len(chatgpt.requests) == 1, text  # only the flagging attempt; the unauthorized seat got nothing
     assert "resp_chatgpt" not in text
     assert len(member.requests) <= member_sends + 1
+
+
+@pytest.mark.asyncio
+async def test_member_bridge_session_serves_client_delta_on_its_lane(async_client, app_instance, origins, monkeypatch):
+    """Default registry (ChatGPT plans only): a member's bridge session stays reusable for its next turn."""
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}], "stream": True}
+    first = await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)
+    assert "resp_member_1" in first.text, first.text
+    delta = {**payload, "previous_response_id": "resp_member_1", "input": [{"role": "user", "content": "second"}]}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=delta)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert "resp_member_2" in text, text  # no 502 continuity loss
+    assert len(member.requests) == 1  # the same live lane, no new socket
+    assert [body.get("previous_response_id") for body in member.bodies] == [None, "resp_member_1"]
+    assert not chatgpt.requests

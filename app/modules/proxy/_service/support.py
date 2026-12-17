@@ -46,7 +46,7 @@ from app.modules.api_keys.service import (
 from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
-from app.modules.proxy.codex_lb_errors import member_health_error
+from app.modules.proxy.codex_lb_errors import is_member_account, member_health_error
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
 from app.modules.proxy.load_balancer import (
     AccountLease,
@@ -1654,6 +1654,9 @@ def _http_bridge_session_supports_service_tier(
     if callable(plan_types_for_model) and not model_allowed_plans:
         if callable(is_suppressed_model) and is_suppressed_model(request_model):
             return False
+        return True
+    if is_member_account(session.account):
+        # A codex-lb member has no ChatGPT plan to match; its own catalog decides at selection and send.
         return True
     account_indexes_cover_owner = True
     current_account_plan: str | None = None
