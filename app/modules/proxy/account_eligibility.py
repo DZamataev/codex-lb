@@ -95,15 +95,15 @@ def owner_unavailable_for_rebind(
     """Only persisted owner state can authorize a durable retirement."""
     hold = member_hold(account)
     if sweep_window is not None:
+        # A member hold carries its own horizon; ``reset_at`` belongs to the status rule.
+        if hold is not None and (
+            hold.reason is MemberHoldReason.AUTH
+            or (hold.reason is MemberHoldReason.KEY_LIMIT and hold.is_active(now + sweep_window))
+        ):
+            return True
         # The inactivity sweep waits past the reset, unlike a waiting request.
-        if account.reset_at is not None and account.reset_at >= now:
-            return False
-        return account.status in HARD_OWNER_UNAVAILABLE_STATUSES or (
-            hold is not None
-            and (
-                hold.reason is MemberHoldReason.AUTH
-                or (hold.reason is MemberHoldReason.KEY_LIMIT and hold.is_active(now + sweep_window))
-            )
+        return account.status in HARD_OWNER_UNAVAILABLE_STATUSES and (
+            account.reset_at is None or account.reset_at < now
         )
     if hold is not None and hold.is_active(now):
         return True

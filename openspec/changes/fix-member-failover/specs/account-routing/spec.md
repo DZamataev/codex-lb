@@ -13,7 +13,6 @@ For an otherwise authorized replay, retirement MUST evaluate the locked account 
 - **WHEN** an authentication hold remains uncleared past its timestamp
 - **THEN** the member remains unavailable for request-time retirement
 
-#### Scenario: Retirement decision is observable
-- **WHEN** the bridge decides whether to retire an owner
-- **THEN** it MUST emit one payload-free decision event with a skip reason or retirement outcome and replacement if known
-- **AND** cancellation and replacement unavailability MUST be distinguishable
+#### Scenario: Retirement outcome is reported, not inferred
+- **WHEN** a request-time retirement attempt finds the owner available, loses the guarded write, or finds the row already retired by another request
+- **THEN** it MUST report that outcome distinctly from a retirement it wrote

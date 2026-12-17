@@ -1038,7 +1038,12 @@ async def _release_http_bridge_retry_circuit_half_open_deferring_cancellation(
 
 
 def _fresh_member_retry_text(session: _HTTPBridgeSession, state: _WebSocketRequestState) -> str | None:
-    """A first-turn refusal can move only the account-neutral request."""
+    """A first-turn refusal can move only the account-neutral request.
+
+    A soft-key session is shared by unrelated fresh requests, so only a hard
+    key's session history makes this request a continuation.
+    """
+    hard = session.key.strength == "hard"
     if (
         state.previous_response_id is not None
         or state.preferred_account_id is not None
@@ -1049,10 +1054,14 @@ def _fresh_member_retry_text(session: _HTTPBridgeSession, state: _WebSocketReque
         or state.operation_parent_response_id is not None
         or state.replay_count
         or state.downstream_visible
+        or state.response_id is not None
         or state.response_event_count
-        or session.last_completed_response_id is not None
-        or session.previous_response_ids
-        or session.downstream_turn_state_aliases - session.synthesized_downstream_turn_state_aliases
+        or hard
+        and (
+            session.last_completed_response_id is not None
+            or bool(session.previous_response_ids)
+            or bool(session.downstream_turn_state_aliases - session.synthesized_downstream_turn_state_aliases)
+        )
         or not state.request_text
     ):
         return None
@@ -3091,13 +3100,17 @@ class _HTTPBridgeRequestSubmitMixin:
                 and not request_state.operation_registered
                 and not session.pending_requests
                 and not session.queued_request_count
-                and session.durable_owner_epoch == 1
-                and session.durable_session_id is not None
             ):
                 retry_text = _fresh_member_retry_text(session, request_state)
-                if retry_text is not None and await self._durable_bridge.release_unsent_member(
-                    session_id=session.durable_session_id,
-                    account_id=session.account.id,
+                # A soft key holds no durable claim; a hard one must give up the claim this attempt made.
+                if retry_text is not None and (
+                    session.durable_session_id is None
+                    or session.durable_owner_epoch is not None
+                    and await self._durable_bridge.release_unsent_member(
+                        session_id=session.durable_session_id,
+                        account_id=session.account.id,
+                        owner_epoch=session.durable_owner_epoch,
+                    )
                 ):
                     exc.retry_text = retry_text
                     request_state.event_queue_revoked = asyncio.Event()
@@ -5012,6 +5025,15 @@ class _HTTPBridgeRequestSubmitMixin:
             if request_state.replay_count >= 1 and not additional_clean_close_retry:
                 return False
             account_bound_replay = False
+            member_retry_text: str | None = None
+            if is_member_account(session.account):
+                # C3: only a member's closed-list refusal of an unanchored first turn moves; anything else surfaces.
+                failure = request_state.member_failure
+                if failure is None or failure.hold_reason is None:
+                    return False
+                member_retry_text = _fresh_member_retry_text(session, request_state)
+                if member_retry_text is None:
+                    return False
             if request_state.previous_response_id is not None:
                 require_preferred_reconnect = False
                 if account_neutral_recovery:
@@ -5048,15 +5070,9 @@ class _HTTPBridgeRequestSubmitMixin:
                     if request_state.fresh_upstream_request_is_retry_safe and request_state.fresh_upstream_request_text
                     else request_state.request_text
                 )
-                if is_member_account(session.account):
-                    failure = request_state.member_failure
-                    if failure is None or failure.hold_reason is None:
-                        return False
-                    candidate_text = _fresh_member_retry_text(session, request_state)
-                    if candidate_text is None:
-                        return False
+                if member_retry_text is not None:
                     # A confirmed refusal keeps the original, dispatched operation.
-                    request_state.request_text = candidate_text
+                    request_state.request_text = candidate_text = member_retry_text
                     request_state.excluded_account_ids.add(session.account.id)
                     candidate_portable = True
                 else:

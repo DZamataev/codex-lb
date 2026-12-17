@@ -672,6 +672,23 @@ def _websocket_affinity_may_resolve_hard_owner(affinity_policy: _AffinityPolicy)
     return _affinity_may_resolve_hard_owner(affinity_policy)
 
 
+def _websocket_member_refusal_may_move(request_state: "_WebSocketRequestState") -> bool:
+    """C3(b): a member's closed-list refusal of an unanchored, unpinned turn before any output.
+
+    Every other member outcome (overload, plain rate limit, model, timeout,
+    anything after ``response.created``) is ambiguous and is surfaced as is.
+    """
+    failure = request_state.member_failure
+    return (
+        failure is not None
+        and failure.hold_reason is not None
+        and request_state.previous_response_id is None
+        and request_state.response_id is None
+        and request_state.awaiting_response_created
+        and _websocket_accepted_replay_can_switch_account(request_state)
+    )
+
+
 def _websocket_accepted_replay_may_exclude_account(request_state: "_WebSocketRequestState") -> bool:
     """Return whether a pre-output replay may exclude the account that failed it.
 
@@ -1100,13 +1117,17 @@ def _websocket_precreated_retry_error_code(
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
+    member: bool = False,
 ) -> str | None:
     """Classify errors for retries that have not exposed downstream output.
 
     Accepted responses delegate to the output-free capacity retry policy;
     pre-created responses must pass visibility and replay-budget guards.
+    A codex-lb member's terminal replays only as its confirmed refusal.
     """
     if request_state is None:
+        return None
+    if member and not _websocket_member_refusal_may_move(request_state):
         return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
         # An accepted response is only replayable under the output-free

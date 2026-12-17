@@ -81,6 +81,7 @@ from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
     DurableBridgeRetryCircuitSnapshot,
+    OwnerRetirement,
 )
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
 from app.modules.proxy.http_bridge_event_batcher import (
@@ -7687,6 +7688,53 @@ def _accepted_anchored_bridge_request_state(**overrides: Any) -> proxy_service._
     }
     values.update(overrides)
     return _accepted_bridge_request_state(**values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "precreated"])
+@pytest.mark.parametrize("refusal", [None, "member_key_limit"], ids=["ambiguous", "closed_list"])
+async def test_member_anchored_bridge_follow_up_is_never_retried(
+    monkeypatch: pytest.MonkeyPatch, accepted: bool, refusal: str | None
+) -> None:
+    """C3 on a member: the closed-list gate precedes the anchored branch, so neither a timeout-like
+    outcome nor a refusal moves a follow-up anchored to the member's own response."""
+    from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CODEX_LB, MemberHoldReason
+    from app.modules.proxy.codex_lb_errors import MemberFailure
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    overrides: dict[str, Any] = (
+        {}
+        if accepted
+        else {
+            "awaiting_response_created": True,
+            "response_id": None,
+            "response_event_count": 0,
+        }
+    )
+    request_state = _accepted_anchored_bridge_request_state(request_id="req-member-anchored", **overrides)
+    if refusal is not None:
+        request_state.member_failure = MemberFailure(
+            code=refusal, raw_code="rate_limit_exceeded", status=429, hold_reason=MemberHoldReason.KEY_LIMIT
+        )
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("request", "bridge-member-anchored", None),
+        key_value="bridge-member-anchored",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.account.kind = ACCOUNT_KIND_CODEX_LB
+    send_text = AsyncMock()
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send_text, close=AsyncMock()))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    reconnect = AsyncMock()
+    monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
+
+    assert await service._retry_http_bridge_precreated_request(session) is False
+
+    reconnect.assert_not_awaited()
+    send_text.assert_not_awaited()
+    assert request_state.excluded_account_ids == set()
+    assert request_state.previous_response_id == "resp-bridge-anchor"
 
 
 @pytest.mark.asyncio
@@ -21507,7 +21555,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         monkeypatch.setattr(
             service._durable_bridge,
             "retire_continuity_owner_if_unavailable",
-            AsyncMock(return_value=False),
+            AsyncMock(return_value=OwnerRetirement.OWNER_AVAILABLE),
         )
     monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
     monkeypatch.setattr(
@@ -35446,7 +35494,9 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
     monkeypatch.setattr(http_bridge_streaming_module, "_ACCOUNT_SELECTION_RECOVERY_HEARTBEAT_SECONDS", 0.001)
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
     monkeypatch.setattr(
-        service._durable_bridge, "retire_continuity_owner_if_unavailable", AsyncMock(return_value=False)
+        service._durable_bridge,
+        "retire_continuity_owner_if_unavailable",
+        AsyncMock(return_value=OwnerRetirement.OWNER_AVAILABLE),
     )
     monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", AsyncMock(return_value=False))
@@ -35693,7 +35743,7 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
     )
     del session
     get_or_create = AsyncMock(side_effect=owner_unavailable)
-    retire = AsyncMock(return_value=True)
+    retire = AsyncMock(return_value=OwnerRetirement.RETIRED)
     monkeypatch.setattr(
         proxy_service,
         "get_settings_cache",
@@ -60959,7 +61009,18 @@ async def test_account_neutral_recovery_submit_records_generated_turn_state_alia
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["rebind_projected", "replacement_unavailable", "cancelled"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "rebind_projected",
+        "rebind_forwarded",
+        "replacement_unavailable",
+        "cancelled",
+        "already_retired",
+        "cas_lost",
+        "owner_available",
+    ],
+)
 async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -61031,14 +61092,23 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
         503,
         proxy_service.openai_error("continuity_owner_policy_conflict", "owner excluded by policy"),
     )
+    retirement = {
+        "already_retired": OwnerRetirement.ALREADY_RETIRED,
+        "cas_lost": OwnerRetirement.CAS_LOST,
+        "owner_available": OwnerRetirement.OWNER_AVAILABLE,
+    }.get(outcome, OwnerRetirement.RETIRED)
     replacement = {
-        "rebind_projected": session,
+        "rebind_forwarded": proxy_service._HTTPBridgeOwnerForward("instance-b", "http://instance-b", session_key),
         "replacement_unavailable": proxy_service.ProxyResponseError(
             502, proxy_service.openai_error("server_error", "no replacement")
         ),
         "cancelled": asyncio.CancelledError(),
-    }[outcome]
+    }.get(outcome, session)
     get_or_create = AsyncMock(side_effect=[owner_unavailable, replacement])
+
+    async def forward_to_owner(**kwargs: Any):
+        yield 'data: {"type":"response.completed"}\n\n'
+
     caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
 
     async def fake_stream_http_bridge_session_events(
@@ -61074,14 +61144,20 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
     )
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
-    retire = AsyncMock(return_value=True)
+    retire = AsyncMock(return_value=retirement)
     monkeypatch.setattr(service._durable_bridge, "retire_continuity_owner_if_unavailable", retire)
     monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
     monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", forward_to_owner)
     monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
 
-    expected = {"replacement_unavailable": proxy_service.ProxyResponseError, "cancelled": asyncio.CancelledError}
+    expected = {
+        "replacement_unavailable": proxy_service.ProxyResponseError,
+        "cancelled": asyncio.CancelledError,
+        "cas_lost": proxy_service.ProxyResponseError,
+        "owner_available": proxy_service.ProxyResponseError,
+    }
     with pytest.raises(expected[outcome]) if outcome in expected else nullcontext():
         async for _chunk in service.stream_http_responses(
             payload,
@@ -61099,10 +61175,21 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
 
     decisions = [r.getMessage() for r in caplog.records if "event=owner_retire" in r.getMessage()]
     assert len(decisions) == 1
-    selected = session.account.id if outcome == "rebind_projected" else None
-    assert f"outcome={outcome} replacement={selected}" in decisions[0]
     assert turn_state not in decisions[0]
     assert retire.await_count == 1
+    if outcome in {"cas_lost", "owner_available"}:
+        # Nothing was retired, so the request keeps the owner's failure and never re-selects.
+        assert "event=owner_retire_skipped" in decisions[0] and f"detail=reason={outcome} " in decisions[0]
+        assert get_or_create.await_count == 1
+        return
+    if outcome == "already_retired":
+        # A racing request retired the row: this one moved, but wrote no retirement of its own.
+        assert "event=owner_retire_skipped" in decisions[0]
+        assert f"reason=already_retired outcome=rebind_projected replacement={session.account.id}" in decisions[0]
+    else:
+        assert "event=owner_retired_on_request" in decisions[0]
+        selected = session.account.id if outcome == "rebind_projected" else None
+        assert f"outcome={outcome} replacement={selected}" in decisions[0]
     assert get_or_create.await_count == 2
     assert len(prepared_states) >= 2
     assert prepared_states[-1].downstream_turn_state_synthesized is True
