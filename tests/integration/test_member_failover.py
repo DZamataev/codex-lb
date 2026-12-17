@@ -150,12 +150,26 @@ async def test_unsent_claim_cleanup_preserves_independent_ownership(db_setup, pi
     assert (lookup.account_id if lookup is not None else None) == (None if released else MEMBER_ID)
 
 
+@pytest.mark.parametrize("own_operation", [True, False], ids=["registered", "unregistered"])
 @pytest.mark.parametrize(
     "pin",
-    [None, "own_turn_state", "other_operation", "alias", "turn_state", "persisted_response", "recovery", "other_owner"],
+    [
+        None,
+        "own_turn_state",
+        "other_operation",
+        "alias",
+        "turn_state",
+        "persisted_response",
+        "recovery",
+        "other_owner",
+        "row_owner",
+    ],
 )
-async def test_refused_operation_rebind_moves_only_an_unused_row(db_setup, pin):
-    """The class-(b) rebind moves the refused operation with its row, or nothing; a pinned row is not wiped."""
+async def test_refused_operation_rebind_moves_only_an_unused_row(db_setup, pin, own_operation):
+    """The class-(b) rebind moves the member's unused row (and the request's own operation), or nothing.
+
+    The fence holds whether or not the refused first turn registered an operation; a pinned row is not wiped.
+    """
     from app.db.models import HttpBridgeRecoveryAttemptRecord, HttpBridgeRecoveryAttemptState
     from tests.integration.test_codex_lb_member_paths import CHATGPT_ID
 
@@ -166,19 +180,28 @@ async def test_refused_operation_rebind_moves_only_an_unused_row(db_setup, pin):
         coordinator, account_id=MEMBER_ID, latest_response_id="resp_old" if pin == "persisted_response" else None
     )
     async with SessionLocal() as db:
-        db.add(
-            HttpBridgeOperationRecord(
-                operation_id="op_new",
-                session_id=session_id,
-                request_fingerprint="new",
-                account_id=CHATGPT_ID if pin == "other_owner" else MEMBER_ID,
-                state="submitted",
-            )
-        )
-        if pin == "other_operation":
+        if own_operation:
             db.add(
                 HttpBridgeOperationRecord(
-                    operation_id="op_prev", session_id=session_id, request_fingerprint="prev", state="completed"
+                    operation_id="op_new",
+                    session_id=session_id,
+                    request_fingerprint="new",
+                    account_id=CHATGPT_ID if pin == "other_owner" else MEMBER_ID,
+                    state="submitted",
+                )
+            )
+        if pin == "row_owner":
+            # The row already belongs to someone other than the refusing member.
+            await db.execute(update(HttpBridgeSessionRecord).values(account_id=CHATGPT_ID))
+        if pin == "other_operation" or (pin == "other_owner" and not own_operation):
+            # A competing submitted operation on the same row (the ordinary-route race).
+            db.add(
+                HttpBridgeOperationRecord(
+                    operation_id="op_prev",
+                    session_id=session_id,
+                    request_fingerprint="prev",
+                    account_id=MEMBER_ID,
+                    state="submitted",
                 )
             )
         elif pin == "alias":
@@ -223,16 +246,20 @@ async def test_refused_operation_rebind_moves_only_an_unused_row(db_setup, pin):
         account_id=CHATGPT_ID,
         clear_continuity=True,
         expected_latest_turn_state="own",
-        rejected_operation_id="op_new",
+        refused_member_id=MEMBER_ID,
+        rejected_operation_id="op_new" if own_operation else None,
     )
     assert moved is (pin in {None, "own_turn_state"})
     async with SessionLocal() as db:
         row = await db.get(HttpBridgeSessionRecord, session_id)
-        operation = await db.get(HttpBridgeOperationRecord, "op_new")
+        operations = {op.operation_id: op.account_id for op in await db.scalars(select(HttpBridgeOperationRecord))}
         aliases = (await db.scalars(select(HttpBridgeSessionAlias.alias_value))).all()
-    assert row is not None and operation is not None
-    assert row.account_id == (CHATGPT_ID if moved else MEMBER_ID)
-    assert operation.account_id == (MEMBER_ID if pin != "other_owner" and not moved else CHATGPT_ID)
+    assert row is not None
+    assert row.account_id == (CHATGPT_ID if moved or pin == "row_owner" else MEMBER_ID)
+    if own_operation:
+        assert operations["op_new"] == (CHATGPT_ID if moved or pin == "other_owner" else MEMBER_ID)
+    # Session and every other operation never split across accounts.
+    assert operations.get("op_prev", row.account_id) == row.account_id
     if not moved:  # fail closed without wiping
         assert row.latest_response_id == ("resp_old" if pin == "persisted_response" else None)
         assert row.latest_turn_state == ("kept" if pin == "turn_state" else None)

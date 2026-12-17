@@ -4,7 +4,9 @@ from dataclasses import dataclass
 
 from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import ProxyResponseError, is_confirmed_pre_dispatch_transport_error
+from app.core.types import JsonValue
 from app.db.models import Account
+from app.modules.proxy._service.http_bridge.accepted_replay import _terminal_payload_reports_output
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
 from app.modules.proxy._service.support import (
     _DeferredAccountBackoffLifecycle,
@@ -12,6 +14,7 @@ from app.modules.proxy._service.support import (
     _WebSocketRequestState,
 )
 from app.modules.proxy.codex_lb_errors import (
+    MemberFailure,
     is_member_account,
     is_member_failover_error,
     member_failure_of,
@@ -24,10 +27,16 @@ MEMBER_BASE_RETRY_CODES = frozenset({"server_is_overloaded", "rate_limit_exceede
 """Member codes the upstream-member contract leaves to the retry handling every account has."""
 
 
+def member_refusal_reports_output(failure: MemberFailure | None, payload: dict[str, JsonValue] | None) -> bool:
+    """A member's fail-over refusal whose own terminal already shows output or billed tokens is never re-sent."""
+    return failure is not None and failure.fails_over and _terminal_payload_reports_output(payload)
+
+
 class MemberSendRefused(ProxyResponseError):
     """The final local eligibility check stopped this create before dispatch."""
 
     retry_text: str | None = None
+    independent_lane: bool = False
 
 
 async def drain_deferred_member_health(

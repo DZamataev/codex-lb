@@ -38,7 +38,7 @@ On every transport, a movable first turn on a codex-lb member MUST be eligible f
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection, preferring the original account when it is selectable and passes ordinary retry-circuit admission; replacement failure MUST NOT allow a third send. Classified account-neutral transport errors and closes after `response.created` MUST NOT be replayed. Active cooldown forbids resend to the failed account. A socket to a codex-lb pool member is exempt: its loss cannot show that the member refused the create, so a member's zero-event or clean-close socket loss MUST NOT be replayed and MUST NOT penalize the member.
+A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. An eligible zero-event failure MUST be replayed at most once on a fresh socket, preferring the original account if selectable and admitted by the ordinary retry circuit; replacement failure MUST NOT allow a third send. Classified account-neutral transport errors, closes after `response.created` and codex-lb member sockets MUST NOT be replayed. Cooldown forbids resend to the failed account.
 
 #### Scenario: Original account preferred unless unselectable
 - **GIVEN** an eligible zero-event replay whose original account is selectable and passes ordinary retry-circuit admission
@@ -150,4 +150,4 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **GIVEN** a request's bridge socket is owned by a codex-lb pool member
 - **WHEN** that socket ends before any response event, including a clean close 1000 or a send failure
 - **THEN** no fresh socket replays the request and no other account receives it
-- **AND** the member is not penalized for the close
+- **AND** the close MUST NOT penalize the member, since it cannot show that the member refused the create

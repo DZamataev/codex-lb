@@ -56,6 +56,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_for, scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import openai_error
+from app.core.openai.member_catalog import member_catalog_allows
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
     ResponsesRequest,
@@ -1092,7 +1093,11 @@ def _refuse_member_send_if_ineligible_or_held(session: Any, request_state: _WebS
     account = getattr(session, "account", None)
     if account is None or not is_member_account(account):
         return
-    if request_state.codex_lb_members_allowed and not is_account_routing_unavailable(account.id):
+    # The member's catalog can drop the model between reuse and send, like a hold can land.
+    catalogued = not request_state.model or member_catalog_allows(
+        account.id, request_state.model, generation=account.upstream_key_generation
+    )
+    if request_state.codex_lb_members_allowed and catalogued and not is_account_routing_unavailable(account.id):
         return
     raise MemberSendRefused(
         503,
@@ -3102,8 +3107,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 and not session.queued_request_count
             ):
                 retry_text = _fresh_member_retry_text(session, request_state)
-                # A soft key holds no durable claim; a hard one must give up the claim this attempt made.
-                if retry_text is not None and (
+                # The claim this attempt made is given up when no turn used the row.
+                released = retry_text is not None and (
                     session.durable_session_id is None
                     or session.durable_owner_epoch is not None
                     and await self._durable_bridge.release_unsent_member(
@@ -3111,8 +3116,11 @@ class _HTTPBridgeRequestSubmitMixin:
                         account_id=session.account.id,
                         owner_epoch=session.durable_owner_epoch,
                     )
-                ):
+                )
+                # A used soft lane's row belongs to its earlier requests and stays; the retry takes its own lane.
+                if retry_text is not None and (released or session.key.strength != "hard"):
                     exc.retry_text = retry_text
+                    exc.independent_lane = not released
                     request_state.event_queue_revoked = asyncio.Event()
                     request_state.event_queue = _HTTPBridgeLiveEventQueue(
                         maxsize=0,
@@ -5327,6 +5335,9 @@ class _HTTPBridgeRequestSubmitMixin:
         *,
         error_message: str | None,
     ) -> Literal["not_replayable", "retried", "failed"]:
+        if is_member_account(session.account):
+            # A member's credential failure is a hold, never a ChatGPT refresh, re-send or permanent mark.
+            return "not_replayable"
         clock = clock_for(self)
         permanent_failure_code = _websocket_auth_failure_permanent_code(error_message)
         bound_to_current_account = request_state.replay_required_account_id == session.account.id

@@ -26,6 +26,7 @@ from app.core.clients.proxy_websocket import (
 from app.core.clock import REAL_CLOCK, Clock, Scheduler
 from app.core.config.settings import get_settings
 from app.core.errors import OpenAIErrorEnvelope, OpenAIErrorParam, openai_error
+from app.core.openai.member_catalog import member_catalog_allows
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import classify_event_type
@@ -1651,13 +1652,17 @@ def _http_bridge_session_supports_service_tier(
     plan_types_for_model = getattr(registry, "plan_types_for_model", None)
     model_allowed_plans = plan_types_for_model(request_model) if callable(plan_types_for_model) else None
     is_suppressed_model = getattr(registry, "is_suppressed_model", None)
+    member = is_member_account(session.account)
     if callable(plan_types_for_model) and not model_allowed_plans:
         if callable(is_suppressed_model) and is_suppressed_model(request_model):
             return False
-        return True
-    if is_member_account(session.account):
-        # A codex-lb member has no ChatGPT plan to match; its own catalog decides at selection and send.
-        return True
+        if not member:
+            return True
+    if member:
+        # A member has no ChatGPT plan to match; its own current catalog decides, as at selection.
+        return member_catalog_allows(
+            session.account.id, request_model, generation=session.account.upstream_key_generation
+        )
     account_indexes_cover_owner = True
     current_account_plan: str | None = None
     current_account_plan_is_authoritative = False

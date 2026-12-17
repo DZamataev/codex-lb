@@ -55,6 +55,7 @@ from app.core.resilience.network_recovery import (
     ProcessNetworkRecovery,
 )
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
+from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.refresh_activity import track_refresh_requests
 from app.core.utils.request_id import ensure_request_id
@@ -68,6 +69,7 @@ from app.modules.proxy._load_balancer.overload_backoff import (
     record_upstream_burst_rejection,
 )
 from app.modules.proxy._load_balancer.quarantine import quarantine_permanent_failure
+from app.modules.proxy._service.http_bridge.proxy_failover import member_refusal_reports_output
 from app.modules.proxy._service.observability import (
     _maybe_log_proxy_request_shape,
     _record_continuity_fail_closed,
@@ -157,6 +159,14 @@ logger = logging.getLogger(__name__)
 
 def _facade() -> Any:
     return sys.modules["app.modules.proxy.service"]
+
+
+def _stream_retry_allowed(
+    code: str, message: str | None, settlement: _StreamSettlement, payload: dict[str, JsonValue] | None
+) -> bool:
+    """A retryable stream terminal, unless it is a member refusal whose own terminal already shows output."""
+    failure = settlement.member_failure
+    return _facade()._should_retry_stream_error(code, message) and not member_refusal_reports_output(failure, payload)
 
 
 def _http_downstream_request_is_sticky(payload: ResponsesRequest, headers: Mapping[str, str]) -> bool:

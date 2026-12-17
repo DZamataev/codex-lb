@@ -4010,18 +4010,20 @@ async def _persist_http_bridge_replacement_account(
     request_state: _WebSocketRequestState | None = None,
     own_turn_state: str | None = None,
 ) -> None:
+    """Persist the replacement before the caller drops local aliases, so a refused move keeps them."""
     if account_id == session.account.id or session.durable_session_id is None or session.durable_owner_epoch is None:
         return
     failure = request_state.member_failure if request_state is not None else None
-    # A member's fail-over refusal before output moves its registered operation with the session.
-    rejected_operation_id = (
-        request_state.operation_id
-        if request_state is not None
-        and request_state.operation_registered
-        and is_member_account(session.account)
-        and failure is not None
-        and failure.fails_over
-        else None
+    # A member's fail-over refusal before output: a fenced move of the member's unused row (and own operation).
+    refusal = request_state is not None and is_member_account(session.account) and bool(failure and failure.fails_over)
+    refusal_fence = (
+        {
+            "refused_member_id": session.account.id,
+            "rejected_operation_id": request_state.operation_id if request_state.operation_registered else None,
+            "expected_latest_turn_state": own_turn_state,
+        }
+        if refusal and request_state is not None
+        else {}
     )
     try:
         rebound = await service._durable_bridge.rebind_session_account(
@@ -4031,9 +4033,7 @@ async def _persist_http_bridge_replacement_account(
             owner_epoch=session.durable_owner_epoch,
             account_id=account_id,
             clear_continuity=True,
-            rejected_operation_id=rejected_operation_id,
-            # The refused request's own synthesized turn state is the only continuity it may carry along.
-            **({"expected_latest_turn_state": own_turn_state} if rejected_operation_id is not None else {}),
+            **refusal_fence,
         )
     except Exception as exc:
         raise ProxyResponseError(
