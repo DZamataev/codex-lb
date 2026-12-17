@@ -204,3 +204,64 @@ def test_member_idle_close_1001_signals_reconnect_without_penalty(app_instance, 
 
     assert health_writes == []
     assert holds == []
+
+
+@pytest.mark.parametrize("path", [_PATH, "/v1/responses"])
+@pytest.mark.parametrize("mode", ["rejection", "reused", "close", "send"])
+def test_direct_member_first_turn_failover(app_instance, monkeypatch, path, mode):
+    from app.core.openai.member_catalog import clear_member_catalogs, store_member_catalog
+    from tests.integration.test_codex_lb_member_paths import CHATGPT_ID, MEMBER_ID, MODEL
+    from tests.integration.test_codex_lb_member_paths import _seed as seed_pool
+    from tests.integration.test_proxy_websocket_responses import (
+        _FailingSendUpstreamWebSocket,
+        _FakeUpstreamMessage,
+        _ws_event,
+    )
+
+    async def prepare():
+        await seed_pool("http://127.0.0.1:9", with_chatgpt=True)
+        store_member_catalog(MEMBER_ID, {MODEL})
+
+    rejection = _ws_event({"type": "error", "status": 401, "error": {"message": "denied"}})
+    batches = [_completed_first_turn_upstream_batch("r1")] if mode == "reused" else []
+    batches.append([_FakeUpstreamMessage("close", close_code=1000) if mode == "close" else rejection])
+    member = (
+        _FailingSendUpstreamWebSocket([])
+        if mode == "send"
+        else _SequencedUpstreamWebSocket([], deferred_message_batches=batches)
+    )
+    fallback = _SequencedUpstreamWebSocket([], deferred_message_batches=[_completed_first_turn_upstream_batch("r2")])
+    selected = []
+
+    async def connect(self, account, *args, **kwargs):
+        selected.append(account.id)
+        return member if len(selected) == 1 else fallback
+
+    async def allow(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", connect)
+    headers = {"originator": "codex_cli_rs", "session_id": "session-member-ws", "thread-id": "thread-member-ws"}
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        client.portal.call(prepare)
+        try:
+            with client.websocket_connect(path, headers=headers) as downstream:
+                if mode == "reused":
+                    downstream.send_json(_create([_FIRST]))
+                    assert _assert_ws_single_response_lifecycle_completed(*_receive_until_terminal(downstream)) == "r1"
+                downstream.send_json(_create([_FIRST]))
+                events, disconnect = _receive_until_terminal(downstream)
+                if mode in {"close", "send"}:
+                    assert selected == [MEMBER_ID]
+                    assert not fallback.sent_text
+                    assert disconnect or events[-1]["type"] in {"error", "response.failed"}
+                else:
+                    assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "r2"
+                    assert selected == [MEMBER_ID, CHATGPT_ID]
+                    assert len(fallback.sent_text) == 1
+        finally:
+            clear_member_catalogs()
+            get_routing_availability_cache().reset()

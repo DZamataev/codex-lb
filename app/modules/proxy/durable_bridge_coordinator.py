@@ -492,6 +492,7 @@ class DurableBridgeSessionCoordinator:
         clear_continuity: bool = False,
         expected_latest_response_id: object = REBIND_ANCHOR_UNFENCED,
         expected_latest_turn_state: object = REBIND_ANCHOR_UNFENCED,
+        rejected_operation_id: str | None = None,
     ) -> bool:
         del api_key_id
         async with self._session() as session:
@@ -503,12 +504,19 @@ class DurableBridgeSessionCoordinator:
                 clear_continuity=clear_continuity,
                 expected_latest_response_id=expected_latest_response_id,
                 expected_latest_turn_state=expected_latest_turn_state,
+                rejected_operation_id=rejected_operation_id,
             )
 
     async def session_latest_continuity(self, *, session_id: str) -> tuple[str | None, str | None] | None:
         """Read the session's current continuity anchors for a fenced clear."""
         async with self._session() as session:
             return await DurableBridgeRepository(session).latest_session_continuity(session_id=session_id)
+
+    async def release_unsent_member(self, *, session_id: str, account_id: str) -> bool:
+        async with self._session() as session:
+            return await DurableBridgeRepository(session).release_unsent_member(
+                session_id=session_id, account_id=account_id
+            )
 
     async def release_live_session(
         self,
@@ -1060,6 +1068,7 @@ class DurableBridgeSessionCoordinator:
         session_id: str,
         expected_account_id: str,
         recovery_deadline_epoch: int,
+        client_anchor: bool = False,
     ) -> bool:
         """Retire a row's owner now when it cannot return before the deadline."""
         async with self._session() as session:
@@ -1067,6 +1076,7 @@ class DurableBridgeSessionCoordinator:
                 session_id,
                 expected_account_id=expected_account_id,
                 recovery_deadline_epoch=recovery_deadline_epoch,
+                client_anchor=client_anchor,
             )
 
     async def mark_instance_draining(self, *, instance_id: str) -> int:

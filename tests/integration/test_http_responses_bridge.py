@@ -8923,15 +8923,9 @@ async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required
     assert second.status_code == 502
     assert second.json()["error"]["code"] == "previous_response_owner_unavailable"
 
-    rejections = [
-        record.getMessage() for record in caplog.records if "owner_unavailable_replay_rejected" in record.getMessage()
-    ]
+    rejections = [record.getMessage() for record in caplog.records if "owner_retire_skipped" in record.getMessage()]
     assert len(rejections) == 1
-    assert any(
-        f"detail=reason={reason}" in rejections[0]
-        for reason in http_bridge_streaming_module.ACCOUNT_NEUTRAL_REPLAY_REJECTIONS
-    )
-    assert "detail=reason=payload_not_full_resend" in rejections[0]
+    assert "detail=reason=client_anchor" in rejections[0]
 
     service = get_proxy_service_for_app(app_instance)
     rows: list[RequestLog] = []
@@ -9352,7 +9346,9 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     assert len(rows) == 1
     assert rows[0].model == follow_up_model
 
-    retired = [r.getMessage() for r in caplog.records if "dead_anchor_owner_retired" in r.getMessage()]
+    retired = [
+        r.getMessage() for r in caplog.records if "outcome=report_bridge_previous_response_not_found" in r.getMessage()
+    ]
     assert len(retired) == 1
 
     after_retirement = await asyncio.wait_for(
@@ -9371,7 +9367,7 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     )
     assert after_retirement.status_code == 404, after_retirement.text
     assert after_retirement.json()["error"]["code"] == "bridge_previous_response_not_found"
-    assert any("dead_anchor_owner_already_retired" in record.getMessage() for record in caplog.records)
+    assert any("reason=already_retired" in record.getMessage() for record in caplog.records)
     assert sent_frames() == seed_frames
 
     # The owner is retired, so the client's anchor-free retry binds elsewhere.
@@ -9537,7 +9533,7 @@ async def test_v1_responses_http_bridge_preserves_context_when_the_owner_cannot_
     assert "previous_response_id" not in replay
     assert replay["input"] == history
     assert served_account_ids[-1] == healthy_account.id
-    assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
+    assert any("outcome=rebind_projected" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -9692,7 +9688,7 @@ async def test_v1_responses_http_bridge_rebinds_when_a_policy_excluded_owner_can
     assert served_account_ids[-1] == healthy_account.id
     retired = [record.getMessage() for record in caplog.records if "owner_retired_on_request" in record.getMessage()]
     assert len(retired) == 1
-    assert "outcome=rebind_without_anchor" in retired[0]
+    assert f"outcome=rebind_projected replacement={healthy_account.id}" in retired[0]
 
 
 @pytest.mark.asyncio
@@ -9903,7 +9899,9 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
         assert explicit.status_code == 404
         assert explicit.json()["error"]["code"] == "bridge_previous_response_not_found"
         assert replacement_upstream.sent_text == []
-        assert any("dead_anchor_owner_retired" in record.getMessage() for record in caplog.records)
+        assert any(
+            "outcome=report_bridge_previous_response_not_found" in record.getMessage() for record in caplog.records
+        )
     else:
         delta_only = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
         assert delta_only.status_code == 502
@@ -9923,7 +9921,7 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     assert json.loads(replacement_upstream.sent_text[0])["input"] == history
     assert "previous_response_id" not in json.loads(replacement_upstream.sent_text[0])
     if not client_anchor:
-        assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
+        assert any("outcome=rebind_projected" in record.getMessage() for record in caplog.records)
     async with SessionLocal() as session:
         rows = (await session.execute(select(HttpBridgeSessionRecord))).scalars().all()
     assert any(row.account_id == replacement_id for row in rows)

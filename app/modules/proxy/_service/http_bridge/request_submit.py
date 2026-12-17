@@ -125,6 +125,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_session_durable_lease,
     _release_http_bridge_unanchored_handoff,
 )
+from app.modules.proxy._service.http_bridge.proxy_failover import MemberSendRefused
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_poison_quarantined,
     _record_http_bridge_quarantine_wedged_pending,
@@ -268,6 +269,7 @@ from app.modules.proxy.load_balancer import (
     effective_routing_tunables,
 )
 from app.modules.proxy.member_ingress import codex_lb_members_ineligible, request_allows_codex_lb_members
+from app.modules.proxy.replay_safety import project_responses_input_for_account_neutral_fresh_replay
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.tool_call_dedupe import (
     dedupe_replayed_side_effect_input_items,
@@ -1035,6 +1037,43 @@ async def _release_http_bridge_retry_circuit_half_open_deferring_cancellation(
     return await _await_task_deferring_cancellation(release_task)
 
 
+def _fresh_member_retry_text(session: _HTTPBridgeSession, state: _WebSocketRequestState) -> str | None:
+    """A first-turn refusal can move only the account-neutral request."""
+    if (
+        state.previous_response_id is not None
+        or state.preferred_account_id is not None
+        or state.hard_continuity_anchor
+        or state.payload_conversation_bound
+        or state.file_required_preferred_account
+        or state.durable_owner_bound_full_resend
+        or state.operation_parent_response_id is not None
+        or state.replay_count
+        or state.downstream_visible
+        or state.response_event_count
+        or session.last_completed_response_id is not None
+        or session.previous_response_ids
+        or session.downstream_turn_state_aliases - session.synthesized_downstream_turn_state_aliases
+        or not state.request_text
+    ):
+        return None
+    text = state.request_text
+    if _websocket_request_text_is_account_neutral_fresh_replay(text):
+        return text
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    items = payload.get("input") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        return None
+    projection = project_responses_input_for_account_neutral_fresh_replay(items, stored_count=len(items))
+    if projection is None:
+        return None
+    payload["input"] = projection.input_items
+    projected = _dumps_compact(payload)
+    return projected if _websocket_request_text_is_account_neutral_fresh_replay(projected) else None
+
+
 def _refuse_member_send_if_ineligible_or_held(session: Any, request_state: _WebSocketRequestState) -> None:
     """The last check before a turn crosses a member's socket.
 
@@ -1046,7 +1085,7 @@ def _refuse_member_send_if_ineligible_or_held(session: Any, request_state: _WebS
         return
     if request_state.codex_lb_members_allowed and not is_account_routing_unavailable(account.id):
         return
-    raise ProxyResponseError(
+    raise MemberSendRefused(
         503,
         openai_error(
             "preferred_account_unavailable",
@@ -3035,7 +3074,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                     upstream_error_code="bridge_continuity_persistence_failed",
                                 )
                     raise
-        except ProxyResponseError:
+        except ProxyResponseError as exc:
             await self._cleanup_http_bridge_submit_interruption(
                 session,
                 request_state=request_state,
@@ -3046,6 +3085,28 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             if not session.upstream_close_attempted:
                 await self._retire_http_bridge_after_drain_if_ready(session)
+            if (
+                isinstance(exc, MemberSendRefused)
+                and request_state.response_create_attempt_count == 0
+                and not request_state.operation_registered
+                and not session.pending_requests
+                and not session.queued_request_count
+                and session.durable_owner_epoch == 1
+                and session.durable_session_id is not None
+            ):
+                retry_text = _fresh_member_retry_text(session, request_state)
+                if retry_text is not None and await self._durable_bridge.release_unsent_member(
+                    session_id=session.durable_session_id,
+                    account_id=session.account.id,
+                ):
+                    exc.retry_text = retry_text
+                    request_state.event_queue_revoked = asyncio.Event()
+                    request_state.event_queue = _HTTPBridgeLiveEventQueue(
+                        maxsize=0,
+                        max_bytes=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES,
+                        revoked=request_state.event_queue_revoked,
+                        scheduler=scheduler_for(self),
+                    )
             raise
         except asyncio.CancelledError as cancellation:
             cleanup_task = scheduler_for(self).create_task(
@@ -4575,6 +4636,9 @@ class _HTTPBridgeRequestSubmitMixin:
         restart_reader: bool = False,
         zero_event_replay: bool = False,
     ) -> bool:
+        # A member socket loss cannot establish that the peer refused the create.
+        if is_member_account(session.account) and (zero_event_replay or restart_reader):
+            return False
         # The admitted body's admission gate can claim the half-open probe;
         # any exit that never advances a send attempt past its baseline must
         # hand that probe back, or a failed reconnect leaves the lease
@@ -4984,13 +5048,21 @@ class _HTTPBridgeRequestSubmitMixin:
                     if request_state.fresh_upstream_request_is_retry_safe and request_state.fresh_upstream_request_text
                     else request_state.request_text
                 )
-                # The send boundary decorates durable operations with
-                # codex_lb_operation_id after selection. Keep that operation
-                # identity on its owner unless a dedicated rebind path has
-                # already replaced the operation ID.
-                candidate_portable = request_state.operation_id is None and (
-                    _websocket_request_text_is_account_neutral_fresh_replay(candidate_text)
-                )
+                if is_member_account(session.account):
+                    failure = request_state.member_failure
+                    if failure is None or failure.hold_reason is None:
+                        return False
+                    candidate_text = _fresh_member_retry_text(session, request_state)
+                    if candidate_text is None:
+                        return False
+                    # A confirmed refusal keeps the original, dispatched operation.
+                    request_state.request_text = candidate_text
+                    request_state.excluded_account_ids.add(session.account.id)
+                    candidate_portable = True
+                else:
+                    candidate_portable = request_state.operation_id is None and (
+                        _websocket_request_text_is_account_neutral_fresh_replay(candidate_text)
+                    )
                 request_text = _prepare_websocket_request_state_for_visible_output_replay(request_state)
                 if request_text is None or request_text != candidate_text:
                     return False

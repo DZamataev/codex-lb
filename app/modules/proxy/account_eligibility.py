@@ -8,6 +8,7 @@ from app.core.auth import token_expiry_epoch_ms
 from app.core.balancer import reauth_reason_blocks_routing
 from app.core.crypto import TokenEncryptor
 from app.db.models import Account, AccountStatus
+from app.modules.accounts.codex_lb_member import MemberHoldReason, member_hold
 
 ROUTABLE_STATUSES = (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
 """Statuses whose sessions keep serving requests (reauth stays routable until expiry)."""
@@ -86,6 +87,36 @@ def reauth_account_is_routing_blocked(
         reauth_reason_blocks_routing(deactivation_reason)
         or reauth_access_token_is_expired(status, access_token_expires_at, now=now)
     )
+
+
+def owner_unavailable_for_rebind(
+    account: Account, now: float, deadline: float, *, sweep_window: float | None = None
+) -> bool:
+    """Only persisted owner state can authorize a durable retirement."""
+    hold = member_hold(account)
+    if sweep_window is not None:
+        # The inactivity sweep waits past the reset, unlike a waiting request.
+        if account.reset_at is not None and account.reset_at >= now:
+            return False
+        return account.status in HARD_OWNER_UNAVAILABLE_STATUSES or (
+            hold is not None
+            and (
+                hold.reason is MemberHoldReason.AUTH
+                or (hold.reason is MemberHoldReason.KEY_LIMIT and hold.is_active(now + sweep_window))
+            )
+        )
+    if hold is not None and hold.is_active(now):
+        return True
+    if account.status == AccountStatus.REAUTH_REQUIRED:
+        return reauth_account_is_routing_blocked(
+            account.status,
+            account.deactivation_reason,
+            account_access_token_expires_at(account, TokenEncryptor()),
+            now=now,
+        )
+    if account.status in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED):
+        return account.reset_at is None or account.reset_at >= deadline
+    return account.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED)
 
 
 def all_accounts_require_reauthentication(
