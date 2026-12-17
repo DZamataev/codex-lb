@@ -120,10 +120,14 @@ class ModelRefreshScheduler:
                 accounts = await accounts_repo.list_accounts()
                 detach_session_objects(session)
             grouped = _group_by_plan(accounts)
+            # Read before any fetch: AuthManager may change an account's status in place during failover.
+            limited_plans = {
+                plan for plan, candidates in grouped.items() if candidates[0].status != AccountStatus.ACTIVE
+            }
             if not grouped:
                 await get_model_registry().clear()
                 get_account_selection_cache().invalidate()
-                logger.info("Model registry cleared because no active accounts remain")
+                logger.info("Model registry cleared because no active or usage-limited accounts remain")
                 await _persist_registry_state_and_bump()
                 return True
 
@@ -152,10 +156,12 @@ class ModelRefreshScheduler:
                 )
                 snapshot = registry.get_snapshot()
                 total_models = len(snapshot.models) if snapshot else 0
+                limited_source_plans = sorted(limited_plans.intersection(per_plan_results))
                 logger.info(
-                    "Model registry refreshed plans=%d total_models=%d",
+                    "Model registry refreshed plans=%d total_models=%d limited_source_plans=%s",
                     len(per_plan_results),
                     total_models,
+                    ",".join(limited_source_plans) or "none",
                 )
                 get_account_selection_cache().invalidate()
                 await _persist_registry_state_and_bump()
@@ -219,17 +225,27 @@ async def _persist_registry_state_and_bump() -> None:
             await poller.bump(NAMESPACE_MODEL_REGISTRY)
 
 
+# A usage-limited account still reads the live catalog; the balancer, not the registry, keeps it out of selection.
+_LIMITED_CATALOG_SOURCE_STATUSES = frozenset({AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED})
+
+
 def _group_by_plan(accounts: list[Account]) -> dict[str, list[Account]]:
-    grouped: dict[str, list[Account]] = {}
+    """Group catalog-source accounts by plan: the ACTIVE ones, or the usage-limited ones when a plan has no ACTIVE."""
+    active: dict[str, list[Account]] = {}
+    limited: dict[str, list[Account]] = {}
     for account in accounts:
-        if account.status != AccountStatus.ACTIVE or is_codex_lb(account):
+        if is_codex_lb(account):
             # Members have their own catalogs (member_catalog); their key must never reach the ChatGPT models API.
             continue
         plan_type = account.plan_type
         if not plan_type:
             continue
-        grouped.setdefault(plan_type, []).append(account)
-    return grouped
+        if account.status == AccountStatus.ACTIVE:
+            active.setdefault(plan_type, []).append(account)
+        elif account.status in _LIMITED_CATALOG_SOURCE_STATUSES:
+            limited.setdefault(plan_type, []).append(account)
+    # A plan with any ACTIVE account keeps exactly its previous inputs; limited accounts never join it.
+    return active | {plan_type: candidates for plan_type, candidates in limited.items() if plan_type not in active}
 
 
 def _error_summary(exc: BaseException) -> str:

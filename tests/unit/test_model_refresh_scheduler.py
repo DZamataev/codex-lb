@@ -18,24 +18,31 @@ from aiohttp.client_reqrep import ConnectionKey
 import app.core.auth.refresh as refresh_module
 import app.core.clients.model_fetcher as model_fetcher_module
 import app.core.openai.model_refresh_scheduler as scheduler_module
-from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
+from app.core.clients.model_fetcher import ModelFetchError
+from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, UpstreamModel
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.db.models import Account, AccountStatus
+from app.modules.accounts.codex_lb_member import ACCOUNT_KIND_CODEX_LB
 
 pytestmark = pytest.mark.unit
 
 
-def _account(account_id: str = "account-1") -> Account:
+def _account(
+    account_id: str = "account-1",
+    *,
+    status: AccountStatus = AccountStatus.ACTIVE,
+    plan_type: str = "team",
+) -> Account:
     return Account(
         id=account_id,
         email=f"{account_id}@example.test",
-        plan_type="team",
+        plan_type=plan_type,
         chatgpt_account_id=f"chatgpt-{account_id}",
         access_token_encrypted=b"encrypted-access-token",
         refresh_token_encrypted=b"encrypted-refresh-token",
         id_token_encrypted=b"encrypted-id-token",
         last_refresh=datetime(2026, 1, 1),
-        status=AccountStatus.ACTIVE,
+        status=status,
     )
 
 
@@ -538,6 +545,190 @@ async def test_refresh_once_clears_registry_when_no_active_accounts(
 
     clear.assert_awaited_once_with()
     invalidate.assert_called_once_with()
+
+
+_EXCLUDED_CATALOG_STATUSES = (AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
+
+
+def test_group_by_plan_uses_limited_accounts_only_for_plans_without_active_ones() -> None:
+    accounts = [
+        _account("team-limited", status=AccountStatus.RATE_LIMITED),
+        _account("pro-rate-limited", status=AccountStatus.RATE_LIMITED, plan_type="pro"),
+        *(_account(f"pro-{status.value}", status=status, plan_type="pro") for status in _EXCLUDED_CATALOG_STATUSES),
+        _account("team-active"),
+        _account("pro-quota-exceeded", status=AccountStatus.QUOTA_EXCEEDED, plan_type="pro"),
+        _account("free-paused", status=AccountStatus.PAUSED, plan_type="free"),
+        *(
+            Account(id=f"member-{status.value}", kind=ACCOUNT_KIND_CODEX_LB, plan_type="codex_lb", status=status)
+            for status in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        ),
+    ]
+
+    grouped = scheduler_module._group_by_plan(accounts)
+
+    assert {plan: [account.id for account in candidates] for plan, candidates in grouped.items()} == {
+        "team": ["team-active"],
+        "pro": ["pro-rate-limited", "pro-quota-exceeded"],
+    }
+
+
+def _patch_leader_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts: list[Account],
+    fetch_models_for_plan: AsyncMock,
+) -> tuple[ModelRegistry, AsyncMock, AsyncMock]:
+    registry = ModelRegistry()
+    persist = AsyncMock()
+    reconcile = AsyncMock()
+
+    class _Leader:
+        async def run_if_leader(self, fn: Callable[[], Awaitable[object]]) -> object:
+            return await fn()
+
+    @contextlib.asynccontextmanager
+    async def _background_session():
+        yield SimpleNamespace(expunge_all=lambda: None)
+
+    class _AccountsRepo:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        async def list_accounts(self) -> list[Account]:
+            return accounts
+
+    monkeypatch.setattr(scheduler_module, "_get_leader_election", lambda: _Leader())
+    monkeypatch.setattr(scheduler_module, "get_background_session", _background_session)
+    monkeypatch.setattr(scheduler_module, "AccountsRepository", _AccountsRepo)
+    monkeypatch.setattr(scheduler_module, "AuthManager", _StubAuthManager)
+    monkeypatch.setattr(scheduler_module, "BackgroundAccountsRepository", MagicMock)
+    monkeypatch.setattr(scheduler_module, "TokenEncryptor", lambda: SimpleNamespace(decrypt=lambda _value: "access"))
+    monkeypatch.setattr(scheduler_module, "_resolve_upstream_route_for_account", AsyncMock(return_value=None))
+    monkeypatch.setattr(scheduler_module, "fetch_models_for_plan", fetch_models_for_plan)
+    monkeypatch.setattr(scheduler_module, "get_model_registry", lambda: registry)
+    monkeypatch.setattr(scheduler_module, "_persist_registry_state_and_bump", persist)
+    monkeypatch.setattr(scheduler_module, "reconcile_model_registry_from_store", reconcile)
+    monkeypatch.setattr(
+        scheduler_module,
+        "get_account_selection_cache",
+        lambda: SimpleNamespace(invalidate=lambda: None),
+    )
+    return registry, persist, reconcile
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_live_catalog_from_usage_limited_accounts(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    accounts = [
+        _account("rate-limited", status=AccountStatus.RATE_LIMITED),
+        _account("quota-exceeded", status=AccountStatus.QUOTA_EXCEEDED),
+        _account("reauth", status=AccountStatus.REAUTH_REQUIRED),
+    ]
+    fetch = AsyncMock(return_value=[_model("gpt-live")])
+    registry, persist, _reconcile = _patch_leader_refresh(monkeypatch, accounts, fetch)
+
+    with caplog.at_level(logging.INFO, logger=scheduler_module.logger.name):
+        await scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)._refresh_once()
+
+    assert [call.args[1] for call in fetch.await_args_list] == ["chatgpt-rate-limited", "chatgpt-quota-exceeded"]
+    snapshot = registry.get_snapshot()
+    assert snapshot is not None
+    assert snapshot.account_plans == {"rate-limited": "team", "quota-exceeded": "team"}
+    assert snapshot.account_catalogs_authoritative is True
+    assert set(registry.get_models_with_fallback()) == {"gpt-live"}
+    persist.assert_awaited_once_with()
+    assert "limited_source_plans=team" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_active_plan_inputs_when_limited_accounts_share_the_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    accounts = [
+        _account("team-limited", status=AccountStatus.RATE_LIMITED),
+        _account("team-active"),
+        _account("pro-limited", status=AccountStatus.QUOTA_EXCEEDED, plan_type="pro"),
+    ]
+    fetch = AsyncMock(return_value=[_model("gpt-live")])
+    registry, _persist, _reconcile = _patch_leader_refresh(monkeypatch, accounts, fetch)
+
+    with caplog.at_level(logging.INFO, logger=scheduler_module.logger.name):
+        await scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)._refresh_once()
+
+    assert [call.args[1] for call in fetch.await_args_list] == ["chatgpt-team-active", "chatgpt-pro-limited"]
+    snapshot = registry.get_snapshot()
+    assert snapshot is not None
+    # The limited same-plan account stays out of the per-account index, as before.
+    assert snapshot.account_plans == {"team-active": "team", "pro-limited": "pro"}
+    assert "limited_source_plans=pro" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_refresh_log_classifies_plans_before_failover_mutates_status(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    accounts = [_account("team-active-1"), _account("team-active-2")]
+    fetch = AsyncMock(return_value=[_model("gpt-live")])
+    _patch_leader_refresh(monkeypatch, accounts, fetch)
+
+    class _ReauthFirstAuthManager:
+        def __init__(self, _repo: object) -> None:
+            pass
+
+        async def ensure_fresh(self, account: Account, *, force: bool = False) -> Account:
+            if account.id == "team-active-1":
+                # AuthManager downgrades the shared Account object on a permanent refresh failure.
+                account.status = AccountStatus.REAUTH_REQUIRED
+                raise scheduler_module.RefreshError("refresh_token_invalidated", "invalidated", True)
+            return account
+
+    monkeypatch.setattr(scheduler_module, "AuthManager", _ReauthFirstAuthManager)
+
+    with caplog.at_level(logging.INFO, logger=scheduler_module.logger.name):
+        await scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)._refresh_once()
+
+    assert [call.args[1] for call in fetch.await_args_list] == ["chatgpt-team-active-2"]
+    assert "limited_source_plans=none" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", _EXCLUDED_CATALOG_STATUSES)
+async def test_refresh_clears_registry_when_only_non_source_accounts_remain(
+    monkeypatch: pytest.MonkeyPatch,
+    status: AccountStatus,
+) -> None:
+    fetch = AsyncMock(return_value=[_model("gpt-live")])
+    registry, persist, _reconcile = _patch_leader_refresh(monkeypatch, [_account("excluded", status=status)], fetch)
+    await registry.update({"team": [_model("gpt-live")]})
+
+    await scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)._refresh_once()
+
+    fetch.assert_not_awaited()
+    assert registry.get_snapshot() is None
+    persist.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_snapshot_when_limited_account_fetches_all_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetch = AsyncMock(side_effect=ModelFetchError(500, "upstream down"))
+    registry, persist, reconcile = _patch_leader_refresh(
+        monkeypatch,
+        [_account("rate-limited", status=AccountStatus.RATE_LIMITED)],
+        fetch,
+    )
+    await registry.update({"team": [_model("gpt-live")]})
+
+    await scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)._refresh_once()
+
+    fetch.assert_awaited_once()
+    assert set(registry.get_models_with_fallback()) == {"gpt-live"}
+    persist.assert_not_awaited()
+    reconcile.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

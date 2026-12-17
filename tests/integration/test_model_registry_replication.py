@@ -125,7 +125,12 @@ async def _stale_leader_export() -> ModelRegistryExport:
     return ModelRegistryExport(snapshot=stale_snapshot, metadata_models=None)
 
 
-async def _add_active_account(account_id: str, *, plan_type: str = "pro") -> None:
+async def _add_active_account(
+    account_id: str,
+    *,
+    plan_type: str = "pro",
+    status: AccountStatus = AccountStatus.ACTIVE,
+) -> None:
     encryptor = TokenEncryptor()
     async with SessionLocal() as session:
         session.add(
@@ -137,7 +142,7 @@ async def _add_active_account(account_id: str, *, plan_type: str = "pro") -> Non
                 refresh_token_encrypted=encryptor.encrypt("refresh"),
                 id_token_encrypted=encryptor.encrypt("id"),
                 last_refresh=utcnow(),
-                status=AccountStatus.ACTIVE,
+                status=status,
             )
         )
         await session.commit()
@@ -273,6 +278,63 @@ async def test_leader_refresh_persists_then_bumps(db_setup, monkeypatch) -> None
     assert row.leader_id == get_settings().http_responses_session_bridge_instance_id
     assert get_model_registry().applied_content_hash == row.content_hash
     assert (await _model_registry_bus_version() or 0) >= 1
+
+
+async def _listed_catalog_slugs(async_client) -> tuple[set[str], set[str]]:
+    v1 = await async_client.get("/v1/models")
+    codex = await async_client.get("/backend-api/codex/models")
+    assert v1.status_code == 200
+    assert codex.status_code == 200
+    return {model["id"] for model in v1.json()["data"]}, {model["id"] for model in codex.json()["data"]}
+
+
+@pytest.mark.parametrize("status", [AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED])
+async def test_leader_tick_with_only_usage_limited_accounts_serves_live_catalog(
+    async_client, monkeypatch, status: AccountStatus
+) -> None:
+    """Regression: a pool that is only usage-limited kept clearing the registry,
+    so both catalog endpoints fell back to the static bootstrap list."""
+    await _add_active_account("acc-limited", status=status)
+    await _add_active_account("acc-reauth", status=AccountStatus.REAUTH_REQUIRED)
+    model = _make_upstream_model(REPLICA_SLUG)
+    fetched: list[list[str]] = []
+
+    async def _stub_fetch(candidates, encryptor, accounts_repo=None):
+        fetched.append([account.id for account in candidates])
+        return scheduler_module._FetchResult(models=[model], account_models={"acc-limited": ("pro", [model])})
+
+    monkeypatch.setattr(scheduler_module, "_get_leader_election", lambda: _StubLeaderElection(leader=True))
+    monkeypatch.setattr(scheduler_module, "_fetch_with_failover", _stub_fetch)
+
+    await scheduler_module.ModelRefreshScheduler(interval_seconds=300, enabled=True)._refresh_once()
+
+    assert fetched == [["acc-limited"]]
+    assert (await _snapshot_row()) is not None
+    for slugs in await _listed_catalog_slugs(async_client):
+        assert REPLICA_SLUG in slugs
+        assert "gpt-5.2" not in slugs  # bootstrap-only slug
+
+
+@pytest.mark.parametrize("status", [AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED, AccountStatus.PAUSED])
+async def test_leader_tick_without_catalog_source_accounts_serves_bootstrap(
+    async_client, monkeypatch, status: AccountStatus
+) -> None:
+    await _leader_persist(await _refreshed_leader_export())
+    assert await reconcile_model_registry_from_store() is True
+    await _add_active_account("acc-unusable", status=status)
+
+    async def _fail_fetch(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("no catalog-source account may be fetched")
+
+    monkeypatch.setattr(scheduler_module, "_get_leader_election", lambda: _StubLeaderElection(leader=True))
+    monkeypatch.setattr(scheduler_module, "_fetch_with_failover", _fail_fetch)
+
+    await scheduler_module.ModelRefreshScheduler(interval_seconds=300, enabled=True)._refresh_once()
+
+    assert get_model_registry().get_snapshot() is None
+    for slugs in await _listed_catalog_slugs(async_client):
+        assert REPLICA_SLUG not in slugs
+        assert "gpt-5.2" in slugs
 
 
 async def test_leader_persist_failure_keeps_refreshed_catalog(db_setup, monkeypatch) -> None:
