@@ -82,6 +82,17 @@ export const AccountSubscriptionInfoResponseSchema = z.object({
   sellerUrl: z.string().nullable(),
 });
 
+const MemberCatalogSchema = z.object({
+  state: z.enum(["ok", "empty", "stale", "missing"]),
+  fetchedAt: z.iso.datetime({ offset: true }).nullable(),
+  modelCount: z.number().int().nonnegative(),
+  lastError: z.object({
+    status: z.number().int(),
+    kind: z.enum(["key_limit", "auth", "rate_limit", "server", "network", "other"]),
+    at: z.iso.datetime({ offset: true }),
+  }).nullable(),
+});
+
 const AccountMemberHoldSchema = z.object({
   reason: z.enum(["auth", "no_capacity", "key_limit"]),
   level: z.number().int().nonnegative(),
@@ -140,6 +151,7 @@ export const AccountSummarySchema = z.object({
   upstreamBaseUrl: z.string().nullable().optional(),
   apiKeyConfigured: z.boolean().optional(),
   memberHold: AccountMemberHoldSchema.nullable().optional(),
+  catalog: MemberCatalogSchema.nullable().optional(),
   memberUsageStaleSince: z.iso.datetime({ offset: true }).nullable().optional(),
   autoPreserveEnabled: z.boolean().optional(),
   autoPreserve: AccountAutoPreserveStatusSchema.nullable().optional(),
@@ -350,6 +362,7 @@ export const CodexLbMemberResponseSchema = z.object({
   upstreamBaseUrl: z.string(),
   routingPolicy: AccountRoutingPolicySchema,
   apiKeyConfigured: z.boolean(),
+  catalog: MemberCatalogSchema.optional(),
 });
 
 export const AccountUpdateRequestSchema = z.object({

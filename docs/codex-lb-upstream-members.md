@@ -31,6 +31,11 @@ Completions, file uploads and requests that reference files, transcription, real
 always use ChatGPT accounts.
 
 A member is chosen for a model only when that model is in the member's own model list.
+Each worker fetches its own copy. The card warns when this worker has no list yet, the list is
+empty, or its last successful fetch was more than an hour ago. The warning includes the last
+failed check if available and appears alongside any hold. A failed refresh leaves an unexpired
+list usable unless the member is held. Replacing the key starts with no list or error for the new key.
+See the [member discovery contract](../openspec/changes/fix-member-failover/specs/model-catalog-compat/spec.md).
 
 ## Quota and pool totals
 
@@ -50,7 +55,15 @@ A member is never deactivated. Instead it is put on a temporary **hold**, shown 
 |---|---|---|
 | API key rejected | The member answered 401/403 | After 60 s the next usage check runs; a success clears it, a failure extends it to 120 s, 300 s, 600 s, then 1800 s |
 | No capacity upstream | The member had no accounts available | After 60 s (never shortens a key-limit hold) |
-| Key limit reached | Your key's own daily limit on the member is used up | At that limit's reset |
+| Key limit reached | A request or model list check reports a key-limit 429, or a usage check finds an exhausted key limit | At the latest applicable reset within 35 days, otherwise after 60 seconds |
+
+The [usage check](../openspec/changes/fix-member-failover/specs/usage-refresh-policy/spec.md) reads
+limits that apply to the entire key. For example, a weekly spending limit can block the key while
+the card still shows plenty of credits. Only credits count toward the displayed capacity.
+Usage checks pause during capacity and key-limit holds. A newer check already in flight can
+clear a hold set by an earlier poll when all applicable limits report positive remaining values.
+Missing values leave the hold in place. A 401 or 403 during model discovery also starts an API key
+rejection hold. See the [member hold and card contract](../openspec/changes/fix-member-failover/specs/upstream-pool-members/spec.md).
 
 **Awaiting check** means the hold time has passed and the member waits for its next usage check. A held member is
 never selected, and **Test account** on it answers `member_on_hold`.

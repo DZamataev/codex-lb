@@ -102,6 +102,7 @@ async def test_create_member_stores_origin_and_encrypted_key_and_never_returns_i
     account_id = str(created["accountId"])
     assert account_id.startswith("codex_lb_")
     assert created == {
+        "catalog": {"state": "missing", "fetchedAt": None, "modelCount": 0, "lastError": None},
         "accountId": account_id,
         "alias": "clb",
         "upstreamBaseUrl": "https://clb.example.com",
@@ -124,6 +125,7 @@ async def test_create_member_stores_origin_and_encrypted_key_and_never_returns_i
     assert summary["upstreamBaseUrl"] == "https://clb.example.com"
     assert summary["apiKeyConfigured"] is True
     assert summary["memberHold"] is None
+    assert summary["catalog"] == created["catalog"]
     assert summary["auth"] is None
 
     assert events == [("account_created", {"account_id": account_id, "kind": "codex_lb", "host": "clb.example.com"})]

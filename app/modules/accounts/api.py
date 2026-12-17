@@ -27,6 +27,7 @@ from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.db.models import Account
 from app.dependencies import AccountsContext, get_accounts_context, get_proxy_service_for_app
 from app.modules.accounts.codex_lb_member import ChatGPTCredentialRequired, InvalidMemberBaseUrl, MemberOnHoldError
+from app.modules.accounts.mappers import member_catalog_summary
 from app.modules.accounts.repository import AccountIdentityConflictError
 from app.modules.accounts.schemas import (
     AccountAliasRequest,
@@ -597,6 +598,7 @@ def _member_host(origin: str | None) -> str | None:
 
 def _member_response(account: Account) -> CodexLbMemberResponse:
     return CodexLbMemberResponse(
+        catalog=member_catalog_summary(account),
         account_id=account.id,
         alias=account.alias or account.id,
         upstream_base_url=account.upstream_base_url or "",

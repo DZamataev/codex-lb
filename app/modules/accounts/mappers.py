@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from app.core import usage as usage_core
 from app.core.auth import DEFAULT_EMAIL, DEFAULT_PLAN, extract_id_token_claims, token_expiry_epoch_ms
 from app.core.crypto import TokenEncryptor
+from app.core.openai.member_catalog import member_catalog
 from app.core.plan_types import coerce_account_plan_type
 from app.core.usage.quota import apply_usage_quota
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
@@ -23,7 +24,9 @@ from app.modules.accounts.schemas import (
     AccountAdditionalQuota,
     AccountAuthStatus,
     AccountAutoPreserveStatus,
+    AccountCatalogError,
     AccountLimitWarmupStatus,
+    AccountMemberCatalog,
     AccountMemberHold,
     AccountRequestUsage,
     AccountSummary,
@@ -361,6 +364,7 @@ def _account_to_summary(
         kind=ACCOUNT_KIND_CODEX_LB if is_member else ACCOUNT_KIND_CHATGPT,
         upstream_base_url=account.upstream_base_url if is_member else None,
         api_key_configured=is_member and bool(_decrypt_token(encryptor, account.access_token_encrypted)),
+        catalog=member_catalog_summary(account) if is_member else None,
         member_hold=_member_hold_summary(account, now_epoch) if is_member else None,
         member_usage_stale_since=_member_usage_stale_since(usage_refreshed_at, now_epoch) if is_member else None,
         auto_preserve_enabled=bool(account.auto_preserve_enabled),
@@ -387,6 +391,21 @@ def _member_usage_stale_since(recorded_at: datetime | None, now: int) -> datetim
         return None
     recorded = recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)
     return recorded_at if now - recorded.timestamp() > MEMBER_USAGE_FRESH_SECONDS else None
+
+
+def member_catalog_summary(account: Account) -> AccountMemberCatalog:
+    catalog = member_catalog(account.id, account.upstream_key_generation)
+    error = catalog.last_error
+    return AccountMemberCatalog(
+        state=catalog.state(),
+        fetched_at=from_epoch_seconds(catalog.fetched_at),
+        model_count=len(catalog.slugs),
+        last_error=AccountCatalogError(
+            status=error.status, kind=error.kind, at=datetime.fromtimestamp(error.at, tz=timezone.utc)
+        )
+        if error
+        else None,
+    )
 
 
 def _member_hold_summary(account: Account, now: int) -> AccountMemberHold | None:

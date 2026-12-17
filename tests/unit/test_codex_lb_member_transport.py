@@ -462,7 +462,18 @@ async def test_key_limit_deadlines_belong_to_their_own_attempt(written_holds) ->
     await record_member_failure(old_key, member_failure_for_code(MEMBER_KEY_LIMIT_CODE, first_record, None), now=1000)
     # After a key rotation, the old generation's deadline never applies to the new key.
     await record_member_failure(new_key, member_failure_for_code(MEMBER_KEY_LIMIT_CODE, first_record, None), now=1000)
-    assert [(w["until"], w["generation"]) for w in written_holds] == [(9000, 4), (5000, 3), (1060, 4)]
+    assert [(w["until"], w["generation"]) for w in written_holds] == [(9000, 4), (5000, 3)]
+
+
+@pytest.mark.asyncio
+async def test_key_rotation_discards_a_failure_even_without_a_deadline(written_holds) -> None:
+    old_key = _member_account()
+    error = normalize_member_proxy_error(_key_limit_error("API key credits daily limit exceeded"), MEMBER_KEY)
+    failure = member_failure_for_code(MEMBER_KEY_LIMIT_CODE, _health_record(error, old_key), None)
+    new_key = _member_account()
+    new_key.upstream_key_generation += 1
+    await record_member_failure(new_key, failure, now=1000)
+    assert written_holds == []
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import time
 from typing import cast
 
 import aiohttp
@@ -22,12 +24,19 @@ from app.core.clients.native_egress import (
     NativeEgressUnavailable,
     discover_native_egress_client,
 )
-from app.core.clients.proxy import _codex_response_status, build_codex_user_agent
+from app.core.clients.proxy import (
+    _codex_response_status,
+    _retry_after_seconds_from_header,
+    _safe_retry_after_header,
+    build_codex_user_agent,
+)
 from app.core.config.settings import get_settings
 from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.proxy_env import resolve_http_proxy_from_env
+from app.modules.accounts.codex_lb_member import MemberHoldReason
+from app.modules.proxy.codex_lb_errors import MemberFailure, member_failure_from_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -241,13 +250,46 @@ async def fetch_models_for_plan(
     return result
 
 
+class MemberModelFetchError(ModelFetchError):
+    """Only local classifications can cross the member error boundary."""
+
+    def __init__(self, status: int, failure: MemberFailure | None = None) -> None:
+        super().__init__(status, f"HTTP {status}")
+        self.failure = failure
+
+
+async def _member_model_error(resp: aiohttp.ClientResponse) -> MemberModelFetchError:
+    if resp.status != 429:
+        return MemberModelFetchError(resp.status)
+    received_at = time.time()
+    retry_after = _safe_retry_after_header(resp.headers)
+    try:
+        try:
+            body = await resp.content.readexactly(16 * 1024)
+        except asyncio.IncompleteReadError as exc:
+            body = exc.partial
+        if not resp.content.at_eof():
+            return MemberModelFetchError(429)
+        payload = json.loads(body)
+    except (aiohttp.ClientError, OSError, ValueError, RecursionError):
+        return MemberModelFetchError(429)
+    failure = member_failure_from_envelope(
+        429,
+        payload,
+        retry_after_seconds=_retry_after_seconds_from_header(retry_after),
+        retry_after_header=retry_after,
+        received_at=received_at,
+    )
+    # The classifier also recognizes unrelated peer codes. Never retain one or the peer message.
+    return MemberModelFetchError(429, failure if failure.hold_reason is MemberHoldReason.KEY_LIMIT else None)
+
+
 async def fetch_member_model_slugs(backend_base_url: str, api_key: str) -> frozenset[str]:
     """Model slugs of a codex-lb upstream member, from ``<backend_base_url>/codex/models``.
 
     Plain aiohttp only (no upstream route, no native egress), redirects are never
-    followed, and a failure's body is never read. Only ``models[].slug`` is taken,
-    and only slugs of a bounded safe shape: nothing else the peer sends is parsed,
-    logged or copied into an exception, so a peer echoing the key cannot leak it.
+    followed. Only a bounded 429 envelope is read for failure classification.
+    On success take only ``models[].slug`` values of a bounded safe shape.
     """
     client_version = await get_codex_version_cache().get_version()
     url = f"{backend_base_url.rstrip('/')}/codex/models?client_version={client_version}"
@@ -262,16 +304,14 @@ async def fetch_member_model_slugs(backend_base_url: str, api_key: str) -> froze
                 timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS),
             ) as resp:
                 if resp.status != 200:
-                    raise ModelFetchError(resp.status, f"HTTP {resp.status}")
+                    raise await _member_model_error(resp)
                 data = await resp.json(content_type=None)
     except ModelFetchError:
         raise
-    except asyncio.TimeoutError as exc:
-        raise ModelFetchError(504, "Member models API timed out", transport_error=True) from exc
-    except (aiohttp.ClientError, OSError, ValueError) as exc:
-        raise ModelFetchError(
-            0, f"Transport error during member model fetch: {type(exc).__name__}", transport_error=True
-        ) from None
+    except asyncio.TimeoutError:
+        raise ModelFetchError(504, "Member models API timed out", transport_error=True) from None
+    except (aiohttp.ClientError, OSError, ValueError, RecursionError):
+        raise ModelFetchError(0, "Member model fetch failed", transport_error=True) from None
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
         raise ModelFetchError(502, "Invalid member models response")

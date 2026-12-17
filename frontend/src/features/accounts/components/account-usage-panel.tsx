@@ -235,6 +235,8 @@ function CodexLbMemberInfo({ account }: { account: AccountSummary }) {
   const { t } = useTranslation();
   const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
   const hold = account.memberHold ?? null;
+  const catalog = account.catalog;
+  const lastError = catalog?.lastError;
   const capacity = [
     account.capacityCreditsPrimary != null ? `5h ${formatCompactNumber(account.capacityCreditsPrimary)}` : null,
     account.capacityCreditsSecondary != null
@@ -262,6 +264,17 @@ function CodexLbMemberInfo({ account }: { account: AccountSummary }) {
             defaultValue: "Usage stale since {{time}}",
             time: formatDateTimeInline(account.memberUsageStaleSince, dateDisplayFormat),
           })}
+        </p>
+      ) : null}
+      {catalog && catalog.state !== "ok" ? (
+        <p className="text-amber-600 dark:text-amber-400">
+          {t(`accounts.codexLbMember.catalog.${catalog.state}`)}
+          {lastError ? ` · ${t("accounts.codexLbMember.catalog.lastError", {
+            status: lastError.status || "",
+            kind: t(`accounts.codexLbMember.catalog.errors.${lastError.kind}`),
+            time: formatDateTimeInline(lastError.at, dateDisplayFormat),
+          })}` : null}
+          {" · "}{t("accounts.codexLbMember.catalog.excluded")}
         </p>
       ) : null}
       <p className={hold ? "text-red-600 dark:text-red-400" : "text-muted-foreground"}>

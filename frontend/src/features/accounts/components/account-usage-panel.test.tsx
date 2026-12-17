@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AccountUsagePanel } from "@/features/accounts/components/account-usage-panel";
+import { AccountSummarySchema } from "@/features/accounts/schemas";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { createAccountSummary, createAccountTrends } from "@/test/mocks/factories";
 import { formatDateTimeInline } from "@/utils/formatters";
@@ -264,6 +265,41 @@ describe("AccountUsagePanel", () => {
     // A member always shows both windows; the unreported one reads "--".
     expect(screen.getByText("5h remaining")).toBeInTheDocument();
     expect(screen.getByText("--")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["missing", "Model list unavailable"],
+    ["stale", "Model list out of date"],
+    ["empty", "Model list empty"],
+  ])("shows this worker's %s catalog and the hold together", (state, label) => {
+    const at = "2025-12-31T23:59:00.000Z";
+    const account = AccountSummarySchema.parse({
+      ...createAccountSummary({ kind: "codex_lb", planType: "codex_lb" }),
+      catalog: {
+        state, fetchedAt: state === "missing" ? null : "2025-12-31T20:00:00Z", modelCount: 0,
+        lastError: { status: 429, kind: "key_limit", at },
+      },
+      memberHold: { reason: "key_limit", level: 0, until: "2026-01-03T00:00:00Z", awaitingCheck: false },
+    });
+    render(<AccountUsagePanel account={account} trends={null} />);
+    const info = screen.getByTestId("codex-lb-member-info");
+    expect(info).toHaveTextContent(label);
+    expect(info).toHaveTextContent("This worker");
+    expect(info).toHaveTextContent("won’t select this member for new requests");
+    expect(info).toHaveTextContent(`429 key limit at ${formatDateTimeInline(at)}`);
+    expect(info).toHaveTextContent("Key limit reached");
+  });
+
+  it("keeps a still usable model list quiet after a refresh error", () => {
+    const account = AccountSummarySchema.parse({
+      ...createAccountSummary({ kind: "codex_lb", planType: "codex_lb" }),
+      catalog: {
+        state: "ok", fetchedAt: "2025-12-31T23:55:00Z", modelCount: 1,
+        lastError: { status: 503, kind: "server", at: "2025-12-31T23:59:00Z" },
+      },
+    });
+    render(<AccountUsagePanel account={account} trends={null} />);
+    expect(screen.getByTestId("codex-lb-member-info")).not.toHaveTextContent("This worker");
   });
 
   it("does not show member details for a ChatGPT account", () => {
