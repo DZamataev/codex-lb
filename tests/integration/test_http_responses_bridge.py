@@ -8830,11 +8830,13 @@ async def test_v1_responses_http_bridge_reports_unavailable_required_owner_when_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retirement", ["owner_available", "cas_lost"])
 async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required_owner(
     async_client,
     app_instance,
     monkeypatch,
     caplog,
+    retirement,
 ):
     """An unroutable continuity owner must name the refusing proof and leave a row.
 
@@ -8843,6 +8845,14 @@ async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required
     container log.
     """
     _install_bridge_settings(monkeypatch, enabled=True)
+    if retirement == "cas_lost":
+        from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
+        from app.modules.proxy.durable_bridge_repository import OwnerRetirement
+
+        async def lost_race(self, **kwargs):
+            return OwnerRetirement.CAS_LOST  # a concurrent owner change beat the guarded write
+
+        monkeypatch.setattr(DurableBridgeSessionCoordinator, "retire_continuity_owner_if_unavailable", lost_race)
     owner_account_id = await _import_account(
         async_client,
         "acc_http_bridge_owner_attribution",
@@ -8925,8 +8935,8 @@ async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required
 
     rejections = [record.getMessage() for record in caplog.records if "owner_retire_skipped" in record.getMessage()]
     assert len(rejections) == 1
-    # A client-anchored request keeps the proof that actually refused it, not a generic anchor reason.
-    assert "detail=reason=proof_rejected:payload_not_full_resend" in rejections[0]
+    # A client-anchored request keeps the proof that actually refused it, plus what retirement found.
+    assert f"detail=reason=proof_rejected:payload_not_full_resend retirement={retirement}" in rejections[0]
 
     service = get_proxy_service_for_app(app_instance)
     rows: list[RequestLog] = []

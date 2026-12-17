@@ -2935,6 +2935,10 @@ class _HTTPBridgeStreamingMixin:
                 ),
             )
             if not retirement.row_retired:
+                # Keep the proof that refused the resend and add what the retirement attempt found.
+                if owner_decision.key is None:
+                    owner_decision.begin(bridge_session_key, retiring_account_id, payload.model, "client_anchor")
+                owner_decision.skip_reason = f"{owner_decision.skip_reason} retirement={retirement.value}"
                 return None
             owner_decision.begin(
                 bridge_session_key,
