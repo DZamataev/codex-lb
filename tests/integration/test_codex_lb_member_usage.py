@@ -1050,6 +1050,8 @@ async def test_a_recovery_poll_never_clears_an_auth_hold_placed_after_it_started
         assert await apply_member_hold(
             _MEMBER_ID, generation=0, hold_version=0, reason=MemberHoldReason.AUTH, recovery=True
         )
+        # The newer hold is also awaiting its own check: only its version tells it apart.
+        await _expire_hold()
 
     await _poll_race(monkeypatch, [_own(5)], commit_order=[0], before_commits=escalate)
     hold = member_hold(await _load_member())
