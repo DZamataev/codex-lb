@@ -36,6 +36,7 @@ class MemberSendRefused(ProxyResponseError):
     """The final local eligibility check stopped this create before dispatch."""
 
     retry_text: str | None = None
+    independent_lane: bool = False
 
 
 async def drain_deferred_member_health(

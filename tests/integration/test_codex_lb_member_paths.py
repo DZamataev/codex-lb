@@ -1160,3 +1160,57 @@ async def test_member_refusal_with_output_in_its_first_terminal_is_not_resent(
     assert len(member.requests) == 1, text
     assert not chatgpt.requests, text
     assert "resp_chatgpt" not in text
+
+
+@pytest.mark.asyncio
+async def test_reused_soft_member_lane_hold_before_send_reselects_on_its_own_lane(
+    async_client, app_instance, origins, monkeypatch
+):
+    """A fresh request reusing a soft member lane, refused at send by a late hold, moves on an independent lane.
+
+    The prior soft row and its aliases stay as they were: they belong to the earlier request, not this one.
+    """
+    from app.db.models import HttpBridgeSessionAlias, HttpBridgeSessionRecord
+    from app.modules.proxy._service.http_bridge import request_submit
+
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    headers = {"originator": "codex_cli_rs"}
+    payload: dict[str, Any] = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "a"}]}
+    payload.update(stream=True, prompt_cache_key="soft-reused")
+    first = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
+    assert "resp_member_1" in first.text, first.text
+
+    async def soft_rows():
+        async with SessionLocal() as db:
+            rows = [(r.id, r.account_id) for r in await db.scalars(select(HttpBridgeSessionRecord))]
+            aliases = sorted(
+                (a.session_id, a.alias_kind, a.alias_value) for a in await db.scalars(select(HttpBridgeSessionAlias))
+            )
+        return rows, aliases
+
+    before = await soft_rows()
+    assert before[0] == [(before[0][0][0], MEMBER_ID)]
+    original = request_submit._refuse_member_send_if_ineligible_or_held
+
+    def hold_at_send(session, state):
+        if session.account.id == MEMBER_ID:
+            get_routing_availability_cache().note_member_hold(MEMBER_ID, "auth", 2**31)
+        original(session, state)
+
+    monkeypatch.setattr(request_submit, "_refuse_member_send_if_ineligible_or_held", hold_at_send)
+    second = {**payload, "input": [{"role": "user", "content": "unrelated"}]}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=second)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert "resp_chatgpt" in text, text
+    assert len(member.bodies) == 1 and len(chatgpt.bodies) == 1
+    rows, aliases = await soft_rows()
+    assert (before[0][0][0], MEMBER_ID) in rows  # the prior soft row keeps its owner
+    assert [a for a in aliases if a[0] == before[0][0][0]] == before[1]  # and its aliases

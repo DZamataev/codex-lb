@@ -3107,8 +3107,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 and not session.queued_request_count
             ):
                 retry_text = _fresh_member_retry_text(session, request_state)
-                # A soft key holds no durable claim; a hard one must give up the claim this attempt made.
-                if retry_text is not None and (
+                # The claim this attempt made is given up when no turn used the row.
+                released = retry_text is not None and (
                     session.durable_session_id is None
                     or session.durable_owner_epoch is not None
                     and await self._durable_bridge.release_unsent_member(
@@ -3116,8 +3116,11 @@ class _HTTPBridgeRequestSubmitMixin:
                         account_id=session.account.id,
                         owner_epoch=session.durable_owner_epoch,
                     )
-                ):
+                )
+                # A used soft lane's row belongs to its earlier requests and stays; the retry takes its own lane.
+                if retry_text is not None and (released or session.key.strength != "hard"):
                     exc.retry_text = retry_text
+                    exc.independent_lane = not released
                     request_state.event_queue_revoked = asyncio.Event()
                     request_state.event_queue = _HTTPBridgeLiveEventQueue(
                         maxsize=0,

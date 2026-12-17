@@ -4371,6 +4371,11 @@ class _HTTPBridgeStreamingMixin:
                 if member_refused:
                     text_data = request_state.request_text = exc.retry_text
                     request_state.replay_count += 1
+                    if exc.independent_lane:
+                        # An independent lane, so the soft lane's row and aliases stay with their own requests.
+                        replay_kind, replay_key = make_http_bridge_account_neutral_replay_key(uuid4().hex)
+                        bridge_session_key = _HTTPBridgeSessionKey(replay_kind, replay_key, session.key.api_key_id)
+                        durable_lookup = None
                 _log_http_bridge_event(
                     "replace_unsent_member" if member_refused else "replace_retired_gate",
                     session.key,
