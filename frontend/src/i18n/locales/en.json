@@ -116,6 +116,7 @@
   "accounts.codexLbMember.catalog.errors.server": "server error",
   "accounts.codexLbMember.catalog.excluded": "This worker won’t select this member for new requests",
   "accounts.codexLbMember.catalog.lastError": "Last check {{status}} {{kind}} at {{time}}",
+  "accounts.codexLbMember.catalog.lastErrorNoStatus": "Last check {{kind}} at {{time}}",
   "accounts.codexLbMember.catalog.missing": "Model list unavailable",
   "accounts.codexLbMember.catalog.stale": "Model list out of date",
   "accounts.codexLbMember.editAction": "Edit codex-lb upstream",

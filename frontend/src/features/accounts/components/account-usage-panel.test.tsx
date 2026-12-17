@@ -290,6 +290,18 @@ describe("AccountUsagePanel", () => {
     expect(info).toHaveTextContent("Key limit reached");
   });
 
+  it("omits the status of a network error without a stray space", () => {
+    const at = "2025-12-31T23:59:00.000Z";
+    const account = AccountSummarySchema.parse({
+      ...createAccountSummary({ kind: "codex_lb", planType: "codex_lb" }),
+      catalog: { state: "missing", fetchedAt: null, modelCount: 0, lastError: { status: 0, kind: "network", at } },
+    });
+    render(<AccountUsagePanel account={account} trends={null} />);
+    expect(screen.getByTestId("codex-lb-member-info").textContent).toContain(
+      `Last check network error at ${formatDateTimeInline(at)}`,
+    );
+  });
+
   it("keeps a still usable model list quiet after a refresh error", () => {
     const account = AccountSummarySchema.parse({
       ...createAccountSummary({ kind: "codex_lb", planType: "codex_lb" }),

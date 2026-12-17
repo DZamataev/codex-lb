@@ -116,6 +116,7 @@
   "accounts.codexLbMember.catalog.errors.server": "サーバーエラー",
   "accounts.codexLbMember.catalog.excluded": "このワーカーは新しいリクエストにこのメンバーを選択しません",
   "accounts.codexLbMember.catalog.lastError": "最終確認 {{time}}（{{status}} {{kind}}）",
+  "accounts.codexLbMember.catalog.lastErrorNoStatus": "最終確認 {{time}}（{{kind}}）",
   "accounts.codexLbMember.catalog.missing": "モデル一覧を取得できません",
   "accounts.codexLbMember.catalog.stale": "モデル一覧が古くなっています",
   "accounts.codexLbMember.editAction": "codex-lb アップストリームを編集",

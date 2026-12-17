@@ -960,3 +960,99 @@ async def test_poll_and_request_both_confirm_a_limit_before_a_positive_poll_fini
         await refresh_member_usage(_MEMBER_ID)
     hold = member_hold(await _load_member())
     assert hold and hold.until == deadline
+
+
+async def _poll_race(monkeypatch, replies: list[dict], commit_order: list[int], before_commits=None) -> None:
+    """Start one poll per reply in order (strictly later each), then let them commit in ``commit_order``."""
+    gates = [asyncio.Event() for _ in replies]
+    started: list[int] = []
+
+    async def gated_fetch(origin: str, key: str):
+        call = len(started)
+        started.append(call)
+        await gates[call].wait()
+        return 200, replies[call]
+
+    monkeypatch.setattr(codex_lb_usage, "_fetch_usage", gated_fetch)
+    polls = []
+    for index in range(len(replies)):
+        polls.append(asyncio.create_task(refresh_member_usage(_MEMBER_ID)))
+        while len(started) <= index:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+    if before_commits is not None:
+        await before_commits()
+    for index in commit_order:
+        gates[index].set()
+        await polls[index]
+
+
+def _own(remaining: float, reset_in: float = 7 * 86400) -> dict:
+    return _payload(
+        limits=[{"source": "api_key_limit", "remaining_value": remaining, "reset_at": _iso(time.time() + reset_in)}]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_newest_exhausted_poll_holds_after_an_older_poll_cleared_a_hold(db_setup, monkeypatch):
+    await _seed(_member())
+    await _poll_race(monkeypatch, [_own(0), _own(5), _own(0, reset_in=86400)], commit_order=[0, 1, 2])
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+    assert hold.until and hold.until <= int(time.time()) + 86400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent", [MemberHoldReason.NO_CAPACITY, MemberHoldReason.KEY_LIMIT])
+async def test_a_newer_positive_poll_clears_only_a_poll_written_limit(db_setup, monkeypatch, concurrent):
+    await _seed(_member())
+
+    async def concurrent_hold():
+        assert await apply_member_hold(
+            _MEMBER_ID, generation=0, hold_version=0, reason=concurrent, until=int(time.time()) + 600
+        )
+
+    await _poll_race(monkeypatch, [_own(0), _own(10)], commit_order=[0, 1], before_commits=concurrent_hold)
+    hold = member_hold(await _load_member())
+    if concurrent is MemberHoldReason.NO_CAPACITY:
+        # The older poll's week-long limit replaced a 60 s capacity hold; it is still the poll's to clear.
+        assert hold is None
+    else:
+        # A request confirmed a key limit: no poll may lift it.
+        assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+
+
+def _awaiting_auth_check():
+    return _member(hold_reason=MemberHoldReason.AUTH, hold_until=int(time.time()) - 1)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_positive_recovery_poll_clears_an_older_recovery_polls_limit(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+    await _poll_race(monkeypatch, [_own(0), _own(5)], commit_order=[0, 1])
+    assert member_hold(await _load_member()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_newer_exhausted_recovery_poll_holds_after_an_older_one_cleared_the_auth_hold(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+    await _poll_race(monkeypatch, [_own(5), _own(0, reset_in=86400)], commit_order=[0, 1])
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+    assert hold.until and hold.until <= int(time.time()) + 86400
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_poll_never_clears_an_auth_hold_placed_after_it_started(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+
+    async def escalate():
+        assert await apply_member_hold(
+            _MEMBER_ID, generation=0, hold_version=0, reason=MemberHoldReason.AUTH, recovery=True
+        )
+        # The newer hold is also awaiting its own check: only its version tells it apart.
+        await _expire_hold()
+
+    await _poll_race(monkeypatch, [_own(5)], commit_order=[0], before_commits=escalate)
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.AUTH and hold.level == 2
