@@ -507,11 +507,12 @@ async def _retire_now(
     deadline_epoch: int,
 ) -> bool:
     async with factory() as session:
-        return await DurableBridgeRepository(session).retire_continuity_owner_if_unavailable(
+        retirement = await DurableBridgeRepository(session).retire_continuity_owner_if_unavailable(
             session_id,
             expected_account_id=account_id,
             recovery_deadline_epoch=deadline_epoch,
         )
+    return retirement.row_retired
 
 
 def _epoch_in(seconds: float) -> int:

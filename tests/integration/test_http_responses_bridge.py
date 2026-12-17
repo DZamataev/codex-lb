@@ -8925,7 +8925,8 @@ async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required
 
     rejections = [record.getMessage() for record in caplog.records if "owner_retire_skipped" in record.getMessage()]
     assert len(rejections) == 1
-    assert "detail=reason=client_anchor" in rejections[0]
+    # A client-anchored request keeps the proof that actually refused it, not a generic anchor reason.
+    assert "detail=reason=proof_rejected:payload_not_full_resend" in rejections[0]
 
     service = get_proxy_service_for_app(app_instance)
     rows: list[RequestLog] = []

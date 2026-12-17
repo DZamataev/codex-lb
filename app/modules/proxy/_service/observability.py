@@ -262,8 +262,8 @@ def _record_continuity_replay_rejected(*, surface: str, reason: str) -> None:
     """Count one refusal to move an unavailable owner's turn to another account.
 
     The recovery gate is a conjunction of independent proofs, so the caller
-    reports the first one that refused; the paired ``owner_unavailable_replay_rejected``
-    bridge event carries the request-scoped identifiers.
+    reports the first one that refused; the request's single ``owner_retire_skipped``
+    bridge event (``reason=proof_rejected:<reason>``) carries the request-scoped identifiers.
     """
     prometheus_available = bool(_service_global("PROMETHEUS_AVAILABLE", PROMETHEUS_AVAILABLE))
     counter = _service_global("continuity_replay_rejected_total", continuity_replay_rejected_total)

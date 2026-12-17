@@ -10,7 +10,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, cast
 
-from sqlalchemy import Row, and_, bindparam, case, delete, exists, func, or_, select, text, true, update
+from sqlalchemy import ColumnElement, Row, and_, bindparam, case, delete, exists, func, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -140,6 +140,54 @@ def durable_bridge_operation_fingerprint(*, api_key_scope: str, request_text: st
 def durable_bridge_operation_id(session_id: str, request_fingerprint: str) -> str:
     """Derive a stable, non-secret operation key for a continuity-bound turn."""
     return f"op_{durable_bridge_hash(f'{session_id}:{request_fingerprint}')[:64]}"
+
+
+class OwnerRetirement(StrEnum):
+    """What a request-path retirement attempt found; ``RETIRED`` and ``ALREADY_RETIRED`` leave the row retired."""
+
+    RETIRED = "retired"
+    ALREADY_RETIRED = "already_retired"
+    OWNER_AVAILABLE = "owner_available"
+    CAS_LOST = "cas_lost"
+
+    @property
+    def row_retired(self) -> bool:
+        return self in (OwnerRetirement.RETIRED, OwnerRetirement.ALREADY_RETIRED)
+
+
+def _unused_claim_conditions(
+    session_id: str, *, operation_id: str | None = None, own_turn_state: str | None = None
+) -> list[ColumnElement[bool]]:
+    """No turn used this row: no continuity, recovery line, foreign alias, or operation but ``operation_id``.
+
+    ``own_turn_state`` is the turn state the proxy synthesized for the refused
+    request itself; it and its alias are the attempt's own, not a pin.
+    """
+    row = HttpBridgeSessionRecord
+    alias = HttpBridgeSessionAlias
+    operations = HttpBridgeOperationRecord.session_id == session_id
+    if operation_id is not None:
+        operations = and_(operations, HttpBridgeOperationRecord.operation_id != operation_id)
+    # A session-header claim registers its own key as an alias before submit.
+    own_aliases = and_(
+        row.session_key_kind == "session_header",
+        alias.alias_kind == "session_header",
+        alias.alias_value == row.session_key_value,
+    )
+    turn_state_unused = row.latest_turn_state.is_(None)
+    if own_turn_state is not None:
+        turn_state_unused = or_(turn_state_unused, row.latest_turn_state == own_turn_state)
+        own_aliases = or_(own_aliases, and_(alias.alias_kind == "turn_state", alias.alias_value == own_turn_state))
+    return [
+        turn_state_unused,
+        row.latest_response_id.is_(None),
+        row.latest_input_item_count.is_(None),
+        row.latest_input_full_fingerprint.is_(None),
+        row.latest_pending_tool_calls_json.is_(None),
+        ~exists().where(alias.session_id == session_id, ~own_aliases),
+        ~exists().where(operations),
+        ~exists().where(HttpBridgeRecoveryAttemptRecord.session_id == session_id),
+    ]
 
 
 def _encode_pending_tool_calls(response_id: str, value: Mapping[str, str] | None) -> str | None:
@@ -1387,6 +1435,10 @@ class DurableBridgeRepository:
         changes a column, the fenced UPDATE matches zero rows, and the caller
         observes a failed clear instead of deleting continuity its episode
         never proved dead.
+
+        ``rejected_operation_id`` moves that operation with the row, only while
+        no turn has used the row; ``expected_latest_turn_state`` then names the
+        refused request's own synthesized turn state.
         """
 
         async with sqlite_writer_section():
@@ -1396,6 +1448,21 @@ class DurableBridgeRepository:
                 HttpBridgeSessionRecord.owner_instance_id == instance_id,
                 HttpBridgeSessionRecord.owner_epoch == owner_epoch,
             ]
+            if rejected_operation_id is not None:
+                # Only a row the refused operation alone ever used may follow it; anything else stays put.
+                conditions += [
+                    HttpBridgeSessionRecord.account_id
+                    == select(HttpBridgeOperationRecord.account_id)
+                    .where(HttpBridgeOperationRecord.operation_id == rejected_operation_id)
+                    .scalar_subquery(),
+                    *_unused_claim_conditions(
+                        session_id,
+                        operation_id=rejected_operation_id,
+                        own_turn_state=expected_latest_turn_state
+                        if isinstance(expected_latest_turn_state, str)
+                        else None,
+                    ),
+                ]
             if clear_continuity:
                 values.update(
                     latest_turn_state=None,
@@ -1409,7 +1476,8 @@ class DurableBridgeRepository:
                         conditions.append(HttpBridgeSessionRecord.latest_response_id.is_(None))
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_response_id == expected_latest_response_id)
-                if expected_latest_turn_state is not REBIND_ANCHOR_UNFENCED:
+                # A refused operation's own turn state may be stored or not yet (``_unused_claim_conditions``).
+                if expected_latest_turn_state is not REBIND_ANCHOR_UNFENCED and rejected_operation_id is None:
                     if expected_latest_turn_state is None:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state.is_(None))
                     else:
@@ -1437,8 +1505,8 @@ class DurableBridgeRepository:
             await self._session.commit()
         return bool(getattr(result, "rowcount", 0))
 
-    async def release_unsent_member(self, *, session_id: str, account_id: str) -> bool:
-        """Drop only the first claim after its submitter proved send never began."""
+    async def release_unsent_member(self, *, session_id: str, account_id: str, owner_epoch: int) -> bool:
+        """Drop a claim after its submitter proved send never began and no turn ever used the row."""
         row = HttpBridgeSessionRecord
         async with sqlite_writer_section():
             result = await self._session.execute(
@@ -1446,25 +1514,10 @@ class DurableBridgeRepository:
                 .where(
                     row.id == session_id,
                     row.account_id == account_id,
-                    row.owner_epoch == 1,
+                    row.owner_epoch == owner_epoch,
                     row.owner_instance_id.is_(None),
                     row.state == HttpBridgeSessionState.CLOSED,
-                    row.latest_turn_state.is_(None),
-                    row.latest_response_id.is_(None),
-                    row.latest_input_item_count.is_(None),
-                    row.latest_input_full_fingerprint.is_(None),
-                    row.latest_pending_tool_calls_json.is_(None),
-                    # A session-header claim registers its own key as an alias before submit.
-                    ~exists().where(
-                        HttpBridgeSessionAlias.session_id == session_id,
-                        or_(
-                            row.session_key_kind != "session_header",
-                            HttpBridgeSessionAlias.alias_kind != "session_header",
-                            HttpBridgeSessionAlias.alias_value != row.session_key_value,
-                        ),
-                    ),
-                    ~exists().where(HttpBridgeOperationRecord.session_id == session_id),
-                    ~exists().where(HttpBridgeRecoveryAttemptRecord.session_id == session_id),
+                    *_unused_claim_conditions(session_id),
                 )
                 .values(account_id=None)
                 .returning(row.id)
@@ -3669,7 +3722,7 @@ class DurableBridgeRepository:
         expected_account_id: str,
         recovery_deadline_epoch: int,
         client_anchor: bool = False,
-    ) -> bool:
+    ) -> OwnerRetirement:
         """Retire one row's owner now, when it cannot return before the deadline.
 
         The scheduled sweep frees a thread six hours after its last turn. This
@@ -3691,7 +3744,7 @@ class DurableBridgeRepository:
         hard ownership for the rest of a rolling deploy.
         """
         if not session_id or not expected_account_id:
-            return False
+            return OwnerRetirement.OWNER_AVAILABLE
         async with sqlite_writer_section():
             owner = await self._session.scalar(
                 select(Account)
@@ -3701,7 +3754,7 @@ class DurableBridgeRepository:
             )
             if owner is None:
                 await self._session.commit()
-                return False
+                return OwnerRetirement.OWNER_AVAILABLE
             if client_anchor:
                 # The existing 404 contract for an explicit anchor is narrower than rebind.
                 unavailable = owner.status in HARD_OWNER_UNAVAILABLE_STATUSES and (
@@ -3711,7 +3764,7 @@ class DurableBridgeRepository:
                 unavailable = owner_unavailable_for_rebind(owner, clock_for(self).time(), recovery_deadline_epoch)
             if not unavailable:
                 await self._session.commit()
-                return False
+                return OwnerRetirement.OWNER_AVAILABLE
             unchanged_owner = select(Account.id).where(
                 Account.id == expected_account_id,
                 Account.status == owner.status,
@@ -3737,12 +3790,13 @@ class DurableBridgeRepository:
             )
             if result.scalar_one_or_none() is not None:
                 await self._session.commit()
-                return True
+                return OwnerRetirement.RETIRED
             # The CAS also matches nothing when a racing duplicate retired this
             # row first. The caller's question is "is this owner retired now?",
             # not "did I retire it", so answer that: otherwise the loser of the
             # race falls through to the retryable owner-unavailable failure the
             # winner just replaced, and a client retrying quickly sees both.
+            # Anything else that moved the row or its owner lost the CAS.
             already_retired = (
                 await self._session.execute(
                     select(
@@ -3755,7 +3809,9 @@ class DurableBridgeRepository:
                 )
             ).one_or_none()
             await self._session.commit()
-        return already_retired is not None and _bridge_continuity_is_abandoned(*already_retired)
+        if already_retired is not None and _bridge_continuity_is_abandoned(*already_retired):
+            return OwnerRetirement.ALREADY_RETIRED
+        return OwnerRetirement.CAS_LOST
 
     async def retire_stale_unavailable_bridge_owners(self, cutoff: datetime, *, now: datetime) -> int:
         """Retire continuity owners that have been unroutable since ``cutoff``.
@@ -3787,8 +3843,13 @@ class DurableBridgeRepository:
         candidates = (
             select(Account)
             .where(
-                or_(Account.status.in_(HARD_OWNER_UNAVAILABLE_STATUSES), Account.member_hold_reason.is_not(None)),
-                or_(Account.reset_at.is_(None), Account.reset_at < now_epoch),
+                or_(
+                    and_(
+                        Account.status.in_(HARD_OWNER_UNAVAILABLE_STATUSES),
+                        or_(Account.reset_at.is_(None), Account.reset_at < now_epoch),
+                    ),
+                    Account.member_hold_reason.is_not(None),
+                ),
                 Account.id.in_(
                     select(HttpBridgeSessionRecord.account_id).where(
                         HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),

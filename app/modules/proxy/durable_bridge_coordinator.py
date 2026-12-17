@@ -29,6 +29,7 @@ from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeRetryCircuitSnapshot,
     DurableBridgeSessionSnapshot,
     DurableBridgeTranscriptTurn,
+    OwnerRetirement,
     durable_bridge_api_key_scope,
 )
 
@@ -512,10 +513,10 @@ class DurableBridgeSessionCoordinator:
         async with self._session() as session:
             return await DurableBridgeRepository(session).latest_session_continuity(session_id=session_id)
 
-    async def release_unsent_member(self, *, session_id: str, account_id: str) -> bool:
+    async def release_unsent_member(self, *, session_id: str, account_id: str, owner_epoch: int) -> bool:
         async with self._session() as session:
             return await DurableBridgeRepository(session).release_unsent_member(
-                session_id=session_id, account_id=account_id
+                session_id=session_id, account_id=account_id, owner_epoch=owner_epoch
             )
 
     async def release_live_session(
@@ -1069,7 +1070,7 @@ class DurableBridgeSessionCoordinator:
         expected_account_id: str,
         recovery_deadline_epoch: int,
         client_anchor: bool = False,
-    ) -> bool:
+    ) -> OwnerRetirement:
         """Retire a row's owner now when it cannot return before the deadline."""
         async with self._session() as session:
             return await DurableBridgeRepository(session).retire_continuity_owner_if_unavailable(

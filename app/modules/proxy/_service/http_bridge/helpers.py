@@ -3997,23 +3997,30 @@ async def _await_cancelled_task(
     return True
 
 
+def _own_synthesized_turn_state(session: _HTTPBridgeSession) -> str | None:
+    """The single turn state this session synthesized itself, when it carries no client-provided one."""
+    own = session.synthesized_downstream_turn_state_aliases
+    return next(iter(own)) if len(own) == 1 and session.downstream_turn_state_aliases <= own else None
+
+
 async def _persist_http_bridge_replacement_account(
     service: _HTTPBridgeServiceProtocol,
     session: _HTTPBridgeSession,
     account_id: str,
     request_state: _WebSocketRequestState | None = None,
+    own_turn_state: str | None = None,
 ) -> None:
     if account_id == session.account.id or session.durable_session_id is None or session.durable_owner_epoch is None:
         return
     failure = request_state.member_failure if request_state is not None else None
-    # A member's confirmed refusal before output moves its registered operation with the session.
+    # A member's fail-over refusal before output moves its registered operation with the session.
     rejected_operation_id = (
         request_state.operation_id
         if request_state is not None
         and request_state.operation_registered
         and is_member_account(session.account)
         and failure is not None
-        and failure.hold_reason is not None
+        and failure.fails_over
         else None
     )
     try:
@@ -4025,6 +4032,8 @@ async def _persist_http_bridge_replacement_account(
             account_id=account_id,
             clear_continuity=True,
             rejected_operation_id=rejected_operation_id,
+            # The refused request's own synthesized turn state is the only continuity it may carry along.
+            **({"expected_latest_turn_state": own_turn_state} if rejected_operation_id is not None else {}),
         )
     except Exception as exc:
         raise ProxyResponseError(
@@ -5098,7 +5107,6 @@ def _log_http_bridge_event(
         "capacity_exhausted_active_sessions",
         "owner_mismatch",
         "owner_forward_fail",
-        "owner_unavailable_replay_rejected",
         "owner_retire_skipped",
         "missing_response_created_timeout",
         "prompt_cache_locality_miss",
@@ -5185,6 +5193,7 @@ for _helper_name in (
     "_record_bridge_drain_recovery_allowed",
     "_is_missing_durable_bridge_table_error",
     "_http_bridge_durable_lease_ttl_seconds",
+    "_own_synthesized_turn_state",
     "_persist_http_bridge_replacement_account",
     "_forwarded_http_bridge_session_key",
     "_http_bridge_requires_cluster_registration",

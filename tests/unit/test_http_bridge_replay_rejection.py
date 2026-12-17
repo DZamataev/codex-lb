@@ -224,22 +224,23 @@ def test_replay_rejection_event_is_logged_at_warning(caplog: pytest.LogCaptureFi
     caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
     key = proxy_service._HTTPBridgeSessionKey("thread_header", "thread-1", None)
 
+    # ``owner_retire_skipped`` supersedes ``owner_unavailable_replay_rejected`` as the single decision event.
     http_bridge_helpers._log_http_bridge_event(
-        "owner_unavailable_replay_rejected",
+        "owner_retire_skipped",
         key,
         account_id="account-1",
         model="gpt-5.4",
-        detail="reason=no_durable_lookup",
+        detail="reason=proof_rejected:no_durable_lookup",
         cache_key_family="thread_header",
         owner_check_applied=True,
     )
 
-    records = [record for record in caplog.records if "owner_unavailable_replay_rejected" in record.getMessage()]
+    records = [record for record in caplog.records if "owner_retire_skipped" in record.getMessage()]
     assert len(records) == 1
     # A refusal nobody can find in the logs is the failure this change exists
     # to fix, so the level is part of the contract.
     assert records[0].levelno == logging.WARNING
-    assert "reason=no_durable_lookup" in records[0].getMessage()
+    assert "reason=proof_rejected:no_durable_lookup" in records[0].getMessage()
     assert "account_id=account-1" in records[0].getMessage()
     assert "key_strength=hard" in records[0].getMessage()
 

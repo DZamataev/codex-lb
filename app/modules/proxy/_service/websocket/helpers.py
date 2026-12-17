@@ -254,6 +254,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _trim_http_bridge_previous_response_input_items as _trim_http_bridge_previous_response_input_items,
 )
+from app.modules.proxy._service.http_bridge.proxy_failover import MEMBER_BASE_RETRY_CODES
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
 )
@@ -670,6 +671,23 @@ def _websocket_affinity_may_resolve_hard_owner(affinity_policy: _AffinityPolicy)
     ``hard_affinity_saturated`` until the connect budget runs out.
     """
     return _affinity_may_resolve_hard_owner(affinity_policy)
+
+
+def _websocket_member_refusal_may_move(request_state: "_WebSocketRequestState") -> bool:
+    """A member's fail-over refusal (``MemberFailure.fails_over``) of an unanchored, unpinned turn before output.
+
+    Hold codes, model-unavailable and redirect move like on forced HTTP; a
+    timeout, unknown terminal or anything after ``response.created`` does not.
+    """
+    failure = request_state.member_failure
+    return (
+        failure is not None
+        and failure.fails_over
+        and request_state.previous_response_id is None
+        and request_state.response_id is None
+        and request_state.awaiting_response_created
+        and _websocket_accepted_replay_can_switch_account(request_state)
+    )
 
 
 def _websocket_accepted_replay_may_exclude_account(request_state: "_WebSocketRequestState") -> bool:
@@ -1100,14 +1118,20 @@ def _websocket_precreated_retry_error_code(
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
+    member: bool = False,
 ) -> str | None:
     """Classify errors for retries that have not exposed downstream output.
 
     Accepted responses delegate to the output-free capacity retry policy;
     pre-created responses must pass visibility and replay-budget guards.
+    A codex-lb member's terminal replays only as its confirmed refusal.
     """
     if request_state is None:
         return None
+    if member and not _websocket_member_refusal_may_move(request_state):
+        failure = request_state.member_failure
+        if failure is None or failure.code not in MEMBER_BASE_RETRY_CODES:
+            return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
         # An accepted response is only replayable under the output-free
         # capacity rule; every pre-created classifier below refuses it.

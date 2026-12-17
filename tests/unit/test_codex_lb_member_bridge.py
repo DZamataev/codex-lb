@@ -235,3 +235,27 @@ async def test_precreated_member_failure_with_new_response_id_keeps_its_raw_code
     assert request_state.upstream_error_code_override == "no_accounts"
     assert request_state.member_failure is not None
     assert request_state.member_failure.code == MEMBER_NO_ACCOUNTS_CODE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "plan", "reusable"), [(ACCOUNT_KIND_CODEX_LB, "codex_lb", True), (None, "free", False)]
+)
+async def test_bridge_session_plan_check_skips_only_members(kind, plan, reusable):
+    """A member has no ChatGPT plan to match; a ChatGPT account outside the model's plans stays unreusable."""
+    from app.core.clients.model_fetcher import _parse_upstream_model
+    from app.core.openai.model_registry import get_model_registry
+    from app.modules.proxy._service.support import _http_bridge_session_supports_service_tier
+
+    models = [_parse_upstream_model({"slug": "gpt-member-reuse", "available_in_plans": ["plus", "pro"]})]
+    await get_model_registry().update({"plus": models, "pro": models})
+    session = SimpleNamespace(
+        account=SimpleNamespace(id="acc-reuse", kind=kind, plan_type=plan), catalog_omission_quota_admission=None
+    )
+    for tier in (None, "auto"):
+        assert (
+            _http_bridge_session_supports_service_tier(
+                cast(Any, session), request_model="gpt-member-reuse", request_service_tier=tier
+            )
+            is reusable
+        )

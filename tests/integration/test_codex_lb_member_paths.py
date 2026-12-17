@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -13,7 +15,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 import app.core.clients.proxy as core_proxy_module
 import app.modules.proxy.service as proxy_module
@@ -47,6 +49,10 @@ class _Origin:
     bodies: list[dict[str, Any]] = field(default_factory=list)
     mode: str = "ok"
     resets_at: int | None = None
+    keep_open: bool = False
+    """A WebSocket serves every turn on one socket (a live bridge) instead of closing after one."""
+    next_modes: list[str] = field(default_factory=list)
+    """Modes for the next requests, in order, before ``mode`` applies."""
 
 
 def _completed(response_id: str) -> dict[str, Any]:
@@ -62,25 +68,35 @@ def _completed(response_id: str) -> dict[str, Any]:
     }
 
 
+_MEMBER_REFUSALS = {
+    429: {"code": "rate_limit_exceeded", "message": "API key cost_usd weekly limit exceeded."},
+    401: {"code": "invalid_api_key", "message": "Invalid API key"},
+    403: {"code": "forbidden", "message": "Forbidden"},
+    503: {"code": "no_accounts", "message": "No available accounts"},
+}
+
+
 def _app(origin: _Origin, name: str) -> web.Application:
-    async def responses(request: web.Request) -> web.StreamResponse:
-        origin.requests.append({**request.headers, ":method": request.method})
-        if origin.mode == "401":
-            return web.json_response({"error": {"code": "invalid_api_key", "message": "Invalid API key"}}, status=401)
+    def turn_events() -> list[dict[str, Any]]:
         events: list[dict[str, Any]]
-        if origin.mode.startswith(("handshake_", "frame_")):
-            stage, raw_status = origin.mode.split("_")
-            status = int(raw_status)
-            code, message = {
-                429: ("rate_limit_exceeded", "API key cost_usd weekly limit exceeded."),
-                401: ("invalid_api_key", "Invalid API key"),
-                403: ("forbidden", "Forbidden"),
-                503: ("no_accounts", "No available accounts"),
-            }[status]
-            error = {"code": code, "message": message}
-            if stage == "handshake":
-                return web.json_response({"error": error}, status=status)
-            events = [{"type": "error", "status": status, "error": error}]
+        if origin.mode == "overloaded":
+            events = [{"type": "error", "status": 503, "error": {"code": "proxy_overloaded", "message": "busy"}}]
+        elif origin.mode == "rate_limited":
+            error = {"code": "rate_limit_exceeded", "message": "Slow down"}  # not an API-key limit
+            events = [{"type": "error", "status": 429, "error": error}]
+        elif origin.mode == "model":
+            events = [{"type": "error", "status": 503, "error": {"code": "no_plan_support_for_model", "message": "x"}}]
+        elif origin.mode == "security":
+            # The member's own pool flagged the chat; only trusted-access accounts may take it.
+            message = (
+                "This chat was flagged for possible cybersecurity risk. To get authorized for security work, "
+                "join the Trusted Access for Cyber program. https://chatgpt.com/cyber"
+            )
+            error = {"type": "invalid_request_error", "code": "invalid_request_error", "message": message}
+            events = [{"type": "error", "status": 400, "error": error}]
+        elif origin.mode.startswith("frame_"):
+            status = int(origin.mode.split("_")[1])
+            events = [{"type": "error", "status": status, "error": _MEMBER_REFUSALS[status]}]
         elif origin.mode == "close":
             events = []
         elif origin.mode == "visible_then_no_accounts":
@@ -134,19 +150,37 @@ def _app(origin: _Origin, name: str) -> web.Application:
                 }
             ]
         else:
-            events = [_RATE_LIMITS, _completed(f"resp_{name}")]
+            turn = f"_{len(origin.bodies)}" if origin.keep_open else ""
+            events = [_RATE_LIMITS, _completed(f"resp_{name}{turn}")]
+        return events
+
+    async def responses(request: web.Request) -> web.StreamResponse:
+        origin.requests.append({**request.headers, ":method": request.method})
+        if origin.next_modes:
+            origin.mode = origin.next_modes.pop(0)
+        if origin.mode == "401":
+            return web.json_response({"error": {"code": "invalid_api_key", "message": "Invalid API key"}}, status=401)
+        if origin.mode.startswith("handshake_"):
+            status = int(origin.mode.split("_")[1])
+            return web.json_response({"error": _MEMBER_REFUSALS[status]}, status=status)
         if request.headers.get("Upgrade", "").lower() == "websocket":
             websocket = web.WebSocketResponse()
             await websocket.prepare(request)
-            message = await websocket.receive()
-            if message.type == aiohttp.WSMsgType.TEXT:
+            while True:
+                try:
+                    message = await websocket.receive(timeout=5 if origin.bodies else None)
+                except TimeoutError:
+                    break  # an idle live socket ends, so server shutdown does not wait on it
+                if message.type != aiohttp.WSMsgType.TEXT:
+                    return websocket
                 origin.bodies.append(json.loads(message.data))
-            else:
-                return websocket
-            for event in events:
-                await websocket.send_str(json.dumps(event))
+                for event in turn_events():
+                    await websocket.send_str(json.dumps(event))
+                if not origin.keep_open:
+                    break
             await websocket.close()
             return websocket
+        events = turn_events()
         await request.read()
         response = web.StreamResponse(
             headers={"Content-Type": "text/event-stream", "x-codex-primary-used-percent": "99"}
@@ -682,7 +716,20 @@ async def test_codex_hard_session_member_rejection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["operation", "project", "queued", "session_header", "close", "echo_key", "visible_then_no_accounts"]
+    "mode",
+    [
+        "operation",
+        "project",
+        "queued",
+        "session_header",
+        "soft_queued",
+        "model",
+        "overloaded",
+        "rate_limited",
+        "close",
+        "echo_key",
+        "visible_then_no_accounts",
+    ],
 )
 async def test_member_bridge_dispatch_boundary(async_client, app_instance, origins, monkeypatch, mode):
     from app.modules.proxy._service.http_bridge import request_submit
@@ -698,7 +745,10 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
         items.insert(0, {"type": "reasoning", "id": "rs_test", "encrypted_content": "opaque", "summary": []})
     if mode == "session_header":
         headers.pop("thread-id")
-    if mode in {"queued", "session_header"}:
+    if mode == "soft_queued":
+        headers = {"originator": "codex_cli_rs"}
+    queued = mode in {"queued", "session_header", "soft_queued"}
+    if queued:
         original = request_submit._refuse_member_send_if_ineligible_or_held
 
         def place_hold(session, state):
@@ -719,13 +769,16 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
             return state, text
 
         monkeypatch.setattr(proxy_module.ProxyService, "_prepare_http_bridge_request", prepare_operation)
-    retry = mode in {"operation", "project", "queued", "session_header"}
-    member.mode = "frame_429" if retry else mode
+    # "overloaded" and "rate_limited" keep base (f91059b97) handling: the retry every account has moves a fresh turn.
+    retry = mode in {"operation", "project", "model", "overloaded", "rate_limited"} or queued
+    member.mode = mode if mode in {"model", "overloaded", "rate_limited"} else "frame_429" if retry else mode
     payload = {"model": MODEL, "instructions": "hi", "input": items, "stream": True}
+    if mode == "soft_queued":
+        payload["prompt_cache_key"] = "soft-member"  # a soft key: no durable claim to release
     response = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
     await _drain(app_instance)
     assert len(member.requests) == 1
-    assert len(member.bodies) == (0 if mode in {"queued", "session_header"} else 1)
+    assert len(member.bodies) == (0 if queued else 1)
     if retry:
         assert "resp_chatgpt" in response.text, response.text
         assert len(chatgpt.bodies) == 1
@@ -734,7 +787,8 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
 
         async with SessionLocal() as db:
             # The refused member keeps neither the hard key nor the operation.
-            assert [row.account_id for row in await db.scalars(select(HttpBridgeSessionRecord))] == [CHATGPT_ID]
+            rows = [row.account_id for row in await db.scalars(select(HttpBridgeSessionRecord))]
+            assert rows == [CHATGPT_ID]
             if mode == "operation":
                 operation = (await db.scalars(select(HttpBridgeOperationRecord))).one()
                 assert operation.state == "completed"
@@ -745,8 +799,8 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
     else:
         assert chatgpt.requests == []
         assert "resp_chatgpt" not in response.text
-    if mode in {"close", "queued", "session_header"}:
-        assert (await _member_row()).member_hold_reason is None
+    if mode in {"close", "model"} or queued:
+        assert (await _member_row()).member_hold_reason is None  # model-unavailable fails over without penalty
 
 
 @pytest.mark.asyncio
@@ -769,3 +823,183 @@ async def test_compact_member_turn_state_pin_does_not_move(async_client, app_ins
     assert "member_auth_rejected" in response.text
     assert len(member.requests) == 1 and not chatgpt.requests
     assert (await _member_row()).member_hold_reason == "auth"
+
+
+async def _hold_member(reason: str) -> None:
+    from app.modules.accounts.codex_lb_member import MemberHoldReason, apply_member_hold
+
+    row = await _member_row()
+    until = int(time.time()) + 3600
+    await apply_member_hold(
+        MEMBER_ID,
+        generation=row.upstream_key_generation,
+        hold_version=row.member_hold_version,
+        reason=MemberHoldReason(reason),
+        until=until,
+    )
+    get_routing_availability_cache().note_member_hold(MEMBER_ID, reason, until)
+
+
+async def _live_member_bridge(async_client, origins, monkeypatch, headers) -> tuple[_Origin, _Origin, dict[str, Any]]:
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}], "stream": True}
+    response = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
+    assert "resp_member_1" in response.text, response.text
+    assert len(member.requests) == 1 and not chatgpt.requests
+    return member, chatgpt, payload
+
+
+_CODEX_HEADERS = {"originator": "codex_cli_rs", "session_id": "session-live", "thread-id": "thread-live"}
+_OUTPUT_ITEM = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["overloaded", "frame_429"])
+async def test_live_member_bridge_anchored_turn_never_moves(async_client, app_instance, origins, monkeypatch, mode):
+    """A follow-up on a member's thread is anchored to it: no outcome of it moves the turn in phase 1."""
+    member, chatgpt, payload = await _live_member_bridge(async_client, origins, monkeypatch, dict(_CODEX_HEADERS))
+    member.mode = mode
+    payload["input"] = [*payload["input"], _OUTPUT_ITEM, {"role": "user", "content": "second"}]
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        # The declined retry surfaces as the bridge's existing 502 stream_incomplete terminal.
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert member.bodies[1].get("previous_response_id") == "resp_member_1"  # the bridge anchored the resend
+    assert len(member.bodies) == 2 and len(member.requests) == 1  # one live socket, one send
+    assert not chatgpt.requests, text
+    assert "resp_chatgpt" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["new_session", "same_session_next_turn", "soft_key_fresh"])
+async def test_live_member_bridge_after_hold(async_client, app_instance, origins, monkeypatch, caplog, variant):
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    soft = variant == "soft_key_fresh"
+    headers = {"originator": "codex_cli_rs"} if soft else dict(_CODEX_HEADERS)
+    if soft:
+        original_post = async_client.post
+
+        async def post_with_cache_key(url, *, headers, json):
+            return await original_post(url, headers=headers, json={**json, "prompt_cache_key": "soft-live"})
+
+        monkeypatch.setattr(async_client, "post", post_with_cache_key)
+    member, chatgpt, payload = await _live_member_bridge(async_client, origins, monkeypatch, headers)
+    await _hold_member("auth")
+    if variant == "new_session":
+        headers.update({"session_id": "session-other", "thread-id": "thread-other"})
+    if variant == "same_session_next_turn":
+        payload["input"] = [*payload["input"], _OUTPUT_ITEM, {"role": "user", "content": "second"}]
+    else:
+        payload["input"] = [{"role": "user", "content": "another"}]
+    response = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
+    await _drain(app_instance)
+    assert len(member.bodies) == 1  # nothing more reaches the held member
+    assert "resp_chatgpt" in response.text, response.text
+    assert len(chatgpt.bodies) == 1
+    decisions = [r.getMessage() for r in caplog.records if "event=owner_retire" in r.getMessage()]
+    if variant == "same_session_next_turn":
+        # The held owner is unavailable: the full resend moves as an account-neutral projection, without its
+        # anchor. That switch writes no durable retirement, so it is logged as a skipped retirement that moved.
+        assert "previous_response_id" not in chatgpt.bodies[0]
+        assert len(decisions) == 1
+        assert "event=owner_retire_skipped" in decisions[0]
+        assert f"reason=account_neutral_switch outcome=rebind_projected replacement={CHATGPT_ID}" in decisions[0]
+    else:
+        assert decisions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["bridge", "forced_http"])
+async def test_member_refusal_never_leaves_security_or_client_anchor_scope(
+    async_client, app_instance, origins, monkeypatch, transport
+):
+    """Negative routing on a member: a trusted-access denial and a client-supplied delta never fall back."""
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = transport == "bridge"
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    policy = "always_websocket" if transport == "bridge" else "always_http"
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", policy)
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "x"}], "stream": True}
+    response = await async_client.post("/backend-api/codex/responses", headers=dict(_CODEX_HEADERS), json=payload)
+    assert "resp_member" in response.text, response.text
+    # A client delta names the member's response: a member refusal of it keeps the client's anchor and owner.
+    member.mode = "frame_429"
+    delta = {**payload, "previous_response_id": "resp_member", "input": [{"role": "user", "content": "y"}]}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=delta)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert member.bodies[-1].get("previous_response_id") == "resp_member" if transport == "bridge" else True
+    assert len(member.bodies if transport == "bridge" else member.requests) == 2, text  # the member refused it itself
+    assert not chatgpt.requests, text
+    assert "resp_chatgpt" not in text
+    # Trusted access: a ChatGPT seat flags the chat and the retry is restricted to authorized accounts. Neither the
+    # flagged seat nor an unauthorized one may take it; the client gets the original security error.
+    async with SessionLocal() as db:
+        await db.execute(update(Account).where(Account.id == MEMBER_ID).values(security_work_authorized=True))
+        await db.execute(update(Account).where(Account.id == CHATGPT_ID).values(routing_policy="burn_first"))
+        await db.execute(update(Account).where(Account.id == MEMBER_ID).values(routing_policy="preserve"))
+        unauthorized = (await db.get(Account, CHATGPT_ID)).__dict__
+        db.add(
+            Account(
+                **{k: unauthorized[k] for k in ("plan_type", "access_token_encrypted", "refresh_token_encrypted")},
+                id="chatgpt-paths-unauthorized",
+                chatgpt_account_id="ws-chatgpt-unauthorized",
+                email="unauthorized@example.com",
+                id_token_encrypted=unauthorized["id_token_encrypted"],
+                routing_policy="preserve",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await db.commit()
+    get_account_selection_cache().invalidate()
+    await get_routing_availability_cache().refresh_from_db()
+    chatgpt.next_modes = ["security"]
+    member.mode = "frame_429"
+    member_sends = len(member.requests)
+    headers = {**_CODEX_HEADERS, "session_id": "session-security", "thread-id": "thread-security"}
+    payload["input"] = [{"role": "user", "content": "flagged"}]
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert "security_work_authorization_required" in text and "chatgpt.com/cyber" in text, text
+    assert len(chatgpt.requests) == 1, text  # only the flagging attempt; the unauthorized seat got nothing
+    assert "resp_chatgpt" not in text
+    assert len(member.requests) <= member_sends + 1
+
+
+@pytest.mark.asyncio
+async def test_member_bridge_session_serves_client_delta_on_its_lane(async_client, app_instance, origins, monkeypatch):
+    """Default registry (ChatGPT plans only): a member's bridge session stays reusable for its next turn."""
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}], "stream": True}
+    first = await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)
+    assert "resp_member_1" in first.text, first.text
+    delta = {**payload, "previous_response_id": "resp_member_1", "input": [{"role": "user", "content": "second"}]}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=delta)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert "resp_member_2" in text, text  # no 502 continuity loss
+    assert len(member.requests) == 1  # the same live lane, no new socket
+    assert [body.get("previous_response_id") for body in member.bodies] == [None, "resp_member_1"]
+    assert not chatgpt.requests

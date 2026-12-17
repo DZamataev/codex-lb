@@ -20,6 +20,9 @@ from app.modules.proxy.codex_lb_errors import (
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, _upstream_error_from_openai
 from app.modules.proxy.load_balancer import AccountLease
 
+MEMBER_BASE_RETRY_CODES = frozenset({"server_is_overloaded", "rate_limit_exceeded"})
+"""Member codes the upstream-member contract leaves to the retry handling every account has."""
+
 
 class MemberSendRefused(ProxyResponseError):
     """The final local eligibility check stopped this create before dispatch."""

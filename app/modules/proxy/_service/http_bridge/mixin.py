@@ -127,6 +127,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _mark_http_bridge_inflight_creation_owner,
     _mark_http_bridge_reader_handoff_reconnect_failed,
     _observe_http_bridge_retained_inflight_marker,
+    _own_synthesized_turn_state,
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
@@ -2384,6 +2385,7 @@ class _HTTPBridgeMixin(
                     release_selected_account_lease=release_selected_account_lease,
                     owner_rebind_affinity=owner_rebind_affinity,
                 )
+            own_turn_state = _own_synthesized_turn_state(session)
             if owner_rebind_affinity is not None or account.id != session.account.id:
                 await self._unregister_http_bridge_turn_states(session)
                 await self._unregister_http_bridge_previous_response_ids(session)
@@ -2399,7 +2401,7 @@ class _HTTPBridgeMixin(
                 session.headers = {
                     key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
                 }
-            await _persist_http_bridge_replacement_account(self, session, account.id, request_state)
+            await _persist_http_bridge_replacement_account(self, session, account.id, request_state, own_turn_state)
             try:
                 await old_upstream.close()
             except Exception:
