@@ -224,7 +224,12 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy.affinity import (
     _extract_model_class,
 )
-from app.modules.proxy.codex_lb_errors import MemberFailure, inspect_member_websocket_frame, is_member_account
+from app.modules.proxy.codex_lb_errors import (
+    MemberFailure,
+    inspect_member_websocket_frame,
+    is_member_account,
+    member_health_error,
+)
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
@@ -3041,6 +3046,8 @@ class _HTTPBridgeUpstreamEventsMixin:
         ``account_health_error_handled`` is set either way so terminal
         finalization does not apply a duplicate penalty.
         """
+        if request_state is not None:
+            error = member_health_error(error, request_state.member_failure, account)
         if request_state is not None and request_state.api_key_reservation is not None:
             request_state.deferred_keyed_stream_health.append(
                 _DeferredKeyedStreamHealthPenalty(

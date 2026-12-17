@@ -132,3 +132,26 @@ def test_stored_access_token_expiry_treats_numeric_overflow_as_unknown(raw_paylo
     token = f"{header}.{body}."
 
     assert stored_access_token_expires_at(encryptor.encrypt(token), encryptor) is None
+
+
+@pytest.mark.parametrize(("reset", "expected"), [(None, True), (199, False), (200, True), (201, True)])
+@pytest.mark.parametrize("status", [AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED])
+def test_owner_limit_recovery_deadline(status, reset, expected):
+    from app.modules.proxy.account_eligibility import owner_unavailable_for_rebind
+
+    assert owner_unavailable_for_rebind(Account(status=status, reset_at=reset), 100, 200) is expected
+
+
+def test_reauth_retirement_uses_current_routing_eligibility():
+    from app.core.balancer.logic import PERMANENT_FAILURE_CODES
+    from app.modules.proxy.account_eligibility import owner_unavailable_for_rebind
+
+    now = 1_700_000_000
+    account = Account(
+        status=AccountStatus.REAUTH_REQUIRED,
+        access_token_encrypted=TokenEncryptor().encrypt(_jwt(expires_at=now + 1)),
+    )
+    assert not owner_unavailable_for_rebind(account, now, now + 60)
+    assert owner_unavailable_for_rebind(account, now + 1, now + 60)
+    account.deactivation_reason = PERMANENT_FAILURE_CODES["token_revoked"]
+    assert owner_unavailable_for_rebind(account, now, now + 60)

@@ -1360,7 +1360,7 @@ async def _process_upstream_websocket_transport_end(
     if account_neutral:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
-    elif not payload_too_large_close:
+    elif not payload_too_large_close and not is_member_account(account):
         replay_request_state = await _pop_replayable_precreated_websocket_request_state(
             reader_owned,
             pending_lock=anyio.Lock(),
@@ -3228,7 +3228,7 @@ class _WebSocketMixin:
                     reader_replay = take_reader_replay_request_state()
                     replay_refusal_reasons: list[str] = []
                     replay_candidate = reader_replay
-                    if replay_candidate is None:
+                    if replay_candidate is None and not is_member_account(account):
                         replay_candidate = await _pop_replayable_precreated_websocket_request_state(
                             pending_requests,
                             pending_lock=pending_lock,

@@ -10,12 +10,13 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, cast
 
-from sqlalchemy import Row, and_, case, delete, exists, func, or_, select, text, true, update
+from sqlalchemy import Row, and_, bindparam, case, delete, exists, func, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import clock_for
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import (
     HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2,
@@ -35,7 +36,7 @@ from app.db.models import (
     HttpBridgeSessionState,
 )
 from app.db.session import sqlite_writer_section
-from app.modules.proxy.account_eligibility import HARD_OWNER_UNAVAILABLE_STATUSES
+from app.modules.proxy.account_eligibility import HARD_OWNER_UNAVAILABLE_STATUSES, owner_unavailable_for_rebind
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KEY_PREFIX,
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KIND,
@@ -1376,6 +1377,7 @@ class DurableBridgeRepository:
         clear_continuity: bool = False,
         expected_latest_response_id: object = REBIND_ANCHOR_UNFENCED,
         expected_latest_turn_state: object = REBIND_ANCHOR_UNFENCED,
+        rejected_operation_id: str | None = None,
     ) -> bool:
         """Persist a replacement account only while this worker owns the lease.
 
@@ -1413,10 +1415,63 @@ class DurableBridgeRepository:
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state == expected_latest_turn_state)
             result = await self._session.execute(update(HttpBridgeSessionRecord).where(*conditions).values(**values))
+            if rejected_operation_id is not None and bool(getattr(result, "rowcount", 0)):
+                # The member refused this operation before any output: it moves with the session, same identity.
+                moved = await self._session.execute(
+                    update(HttpBridgeOperationRecord)
+                    .where(
+                        HttpBridgeOperationRecord.operation_id == rejected_operation_id,
+                        HttpBridgeOperationRecord.session_id == session_id,
+                        HttpBridgeOperationRecord.state == "submitted",
+                        HttpBridgeOperationRecord.response_id.is_(None),
+                        HttpBridgeOperationRecord.event_bytes == 0,
+                    )
+                    .values(account_id=account_id, updated_at=utcnow())
+                    .returning(HttpBridgeOperationRecord.operation_id)
+                )
+                if moved.scalar_one_or_none() is None:
+                    await self._session.rollback()
+                    return False
             if clear_continuity and bool(getattr(result, "rowcount", 0)):
                 await self._clear_aliases_for_session(session_id)
             await self._session.commit()
         return bool(getattr(result, "rowcount", 0))
+
+    async def release_unsent_member(self, *, session_id: str, account_id: str) -> bool:
+        """Drop only the first claim after its submitter proved send never began."""
+        row = HttpBridgeSessionRecord
+        async with sqlite_writer_section():
+            result = await self._session.execute(
+                update(row)
+                .where(
+                    row.id == session_id,
+                    row.account_id == account_id,
+                    row.owner_epoch == 1,
+                    row.owner_instance_id.is_(None),
+                    row.state == HttpBridgeSessionState.CLOSED,
+                    row.latest_turn_state.is_(None),
+                    row.latest_response_id.is_(None),
+                    row.latest_input_item_count.is_(None),
+                    row.latest_input_full_fingerprint.is_(None),
+                    row.latest_pending_tool_calls_json.is_(None),
+                    # A session-header claim registers its own key as an alias before submit.
+                    ~exists().where(
+                        HttpBridgeSessionAlias.session_id == session_id,
+                        or_(
+                            row.session_key_kind != "session_header",
+                            HttpBridgeSessionAlias.alias_kind != "session_header",
+                            HttpBridgeSessionAlias.alias_value != row.session_key_value,
+                        ),
+                    ),
+                    ~exists().where(HttpBridgeOperationRecord.session_id == session_id),
+                    ~exists().where(HttpBridgeRecoveryAttemptRecord.session_id == session_id),
+                )
+                .values(account_id=None)
+                .returning(row.id)
+            )
+            released = result.scalar_one_or_none() is not None
+            await self._session.commit()
+        return released
 
     async def release_session(
         self,
@@ -3613,24 +3668,23 @@ class DurableBridgeRepository:
         *,
         expected_account_id: str,
         recovery_deadline_epoch: int,
+        client_anchor: bool = False,
     ) -> bool:
         """Retire one row's owner now, when it cannot return before the deadline.
 
         The scheduled sweep frees a thread six hours after its last turn. This
         is the request-path counterpart, and it asks a narrower question: can
         this owner come back before the request that is waiting on it gives up?
-        ``reset_at`` is the answer for a rate or quota limit; ``paused``,
-        ``reauth_required`` and ``deactivated`` carry no horizon at all, so the
-        answer for them is always no.
+        ``owner_unavailable_for_rebind`` answers it from the owner row re-read
+        under the lock; ``client_anchor`` keeps the narrower status-only rule
+        behind the explicit-anchor 404 contract.
 
-        Mirrors ``StickySessionsRepository.abandon_legacy_session_header_owner_if_unavailable``,
-        including why the account row is locked first: PostgreSQL evaluates the
-        status subquery from the UPDATE's snapshot, so without the lock a
-        concurrent recovery can commit while this statement waits on the
-        session row and the stale snapshot would still authorize a retirement.
-        The status predicate stays inside the UPDATE as a second, database-level
-        invariant so a later refactor cannot turn a prior observation into an
-        unconditional write.
+        The account row is locked first because PostgreSQL evaluates a status
+        subquery from the UPDATE's snapshot: without the lock a concurrent
+        recovery or hold clear can commit while this statement waits on the
+        session row. The UPDATE is still guarded by every field the decision
+        read, so a changed owner matches zero rows instead of authorizing a
+        retirement from a stale observation.
 
         Writes the scope marker alone and leaves the timestamp NULL, so a
         replica running the previous build keeps treating ``account_id`` as
@@ -3638,39 +3692,49 @@ class DurableBridgeRepository:
         """
         if not session_id or not expected_account_id:
             return False
-        owner_status_lock = (
-            select(Account.status, Account.reset_at).where(Account.id == expected_account_id).with_for_update()
-        )
-        unavailable_owner = select(Account.id).where(
-            Account.id == expected_account_id,
-            Account.status.in_(HARD_OWNER_UNAVAILABLE_STATUSES),
-            or_(Account.reset_at.is_(None), Account.reset_at >= recovery_deadline_epoch),
-        )
-        statement = (
-            update(HttpBridgeSessionRecord)
-            .where(
-                HttpBridgeSessionRecord.id == session_id,
-                HttpBridgeSessionRecord.account_id == expected_account_id,
-                HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),
-                HttpBridgeSessionRecord.continuity_abandonment_scope.is_(None),
-                HttpBridgeSessionRecord.account_id.in_(unavailable_owner),
-            )
-            .values(continuity_abandonment_scope=_REQUEST_PATH_ABANDONMENT_SCOPE)
-            .returning(HttpBridgeSessionRecord.id)
-        )
         async with sqlite_writer_section():
-            locked = (await self._session.execute(owner_status_lock)).one_or_none()
-            if locked is None or locked[0] not in HARD_OWNER_UNAVAILABLE_STATUSES:
+            owner = await self._session.scalar(
+                select(Account)
+                .where(Account.id == expected_account_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if owner is None:
                 await self._session.commit()
                 return False
-            owner_reset_at = locked[1]
-            if owner_reset_at is not None and owner_reset_at < recovery_deadline_epoch:
-                # The owner is expected back inside the window the caller is
-                # willing to wait, so waiting keeps the upstream prompt cache
-                # instead of forcing a full resend onto another account.
+            if client_anchor:
+                # The existing 404 contract for an explicit anchor is narrower than rebind.
+                unavailable = owner.status in HARD_OWNER_UNAVAILABLE_STATUSES and (
+                    owner.reset_at is None or owner.reset_at >= recovery_deadline_epoch
+                )
+            else:
+                unavailable = owner_unavailable_for_rebind(owner, clock_for(self).time(), recovery_deadline_epoch)
+            if not unavailable:
                 await self._session.commit()
                 return False
-            result = await self._session.execute(statement)
+            unchanged_owner = select(Account.id).where(
+                Account.id == expected_account_id,
+                Account.status == owner.status,
+                Account.reset_at == owner.reset_at,
+                Account.kind == owner.kind,
+                Account.deactivation_reason == owner.deactivation_reason,
+                Account.access_token_encrypted == owner.access_token_encrypted,
+                Account.upstream_key_generation == owner.upstream_key_generation,
+                Account.member_hold_version == owner.member_hold_version,
+                Account.member_hold_reason == owner.member_hold_reason,
+                Account.member_hold_until == owner.member_hold_until,
+            )
+            result = await self._session.execute(
+                update(HttpBridgeSessionRecord)
+                .where(
+                    HttpBridgeSessionRecord.id == session_id,
+                    HttpBridgeSessionRecord.account_id.in_(unchanged_owner),
+                    HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),
+                    HttpBridgeSessionRecord.continuity_abandonment_scope.is_(None),
+                )
+                .values(continuity_abandonment_scope=_REQUEST_PATH_ABANDONMENT_SCOPE)
+                .returning(HttpBridgeSessionRecord.id)
+            )
             if result.scalar_one_or_none() is not None:
                 await self._session.commit()
                 return True
@@ -3720,9 +3784,22 @@ class DurableBridgeRepository:
         now_naive = to_utc_naive(now)
         cutoff_naive = to_utc_naive(cutoff)
         now_epoch = naive_utc_to_epoch(now_naive)
-        unavailable_account_ids = select(Account.id).where(
-            Account.status.in_(HARD_OWNER_UNAVAILABLE_STATUSES),
-            or_(Account.reset_at.is_(None), Account.reset_at < now_epoch),
+        candidates = (
+            select(Account)
+            .where(
+                or_(Account.status.in_(HARD_OWNER_UNAVAILABLE_STATUSES), Account.member_hold_reason.is_not(None)),
+                or_(Account.reset_at.is_(None), Account.reset_at < now_epoch),
+                Account.id.in_(
+                    select(HttpBridgeSessionRecord.account_id).where(
+                        HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),
+                        HttpBridgeSessionRecord.continuity_abandonment_scope.is_(None),
+                        HttpBridgeSessionRecord.last_seen_at < cutoff_naive,
+                    )
+                ),
+            )
+            .order_by(Account.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         tombstone_stmt = (
             update(HttpBridgeSessionRecord)
@@ -3740,7 +3817,7 @@ class DurableBridgeRepository:
                     and_(
                         HttpBridgeSessionRecord.continuity_abandonment_scope.is_(None),
                         HttpBridgeSessionRecord.account_id.is_not(None),
-                        HttpBridgeSessionRecord.account_id.in_(unavailable_account_ids),
+                        HttpBridgeSessionRecord.account_id.in_(bindparam("unavailable_ids", expanding=True)),
                     ),
                 ),
             )
@@ -3761,7 +3838,15 @@ class DurableBridgeRepository:
             ),
         )
         async with sqlite_writer_section():
-            tombstoned = len((await self._session.execute(tombstone_stmt)).scalars().all())
+            window = (now_naive - cutoff_naive).total_seconds()
+            unavailable_ids = [
+                account.id
+                for account in (await self._session.scalars(candidates))
+                if owner_unavailable_for_rebind(account, now_epoch, now_epoch, sweep_window=window)
+            ]
+            tombstoned = len(
+                (await self._session.execute(tombstone_stmt, {"unavailable_ids": unavailable_ids})).scalars().all()
+            )
             # Aliases first, matching ``purge_closed_before``: the FK cascade
             # would cover it, but SQLite builds without foreign-key enforcement
             # would leave orphans that later resolve to a deleted session.

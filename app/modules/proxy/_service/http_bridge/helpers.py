@@ -196,6 +196,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,
     _sticky_key_from_turn_state_header,
 )
+from app.modules.proxy.codex_lb_errors import is_member_account
 from app.modules.proxy.continuity import (
     is_http_bridge_account_neutral_replay,
     make_http_bridge_account_neutral_replay_key,
@@ -4000,9 +4001,21 @@ async def _persist_http_bridge_replacement_account(
     service: _HTTPBridgeServiceProtocol,
     session: _HTTPBridgeSession,
     account_id: str,
+    request_state: _WebSocketRequestState | None = None,
 ) -> None:
     if account_id == session.account.id or session.durable_session_id is None or session.durable_owner_epoch is None:
         return
+    failure = request_state.member_failure if request_state is not None else None
+    # A member's confirmed refusal before output moves its registered operation with the session.
+    rejected_operation_id = (
+        request_state.operation_id
+        if request_state is not None
+        and request_state.operation_registered
+        and is_member_account(session.account)
+        and failure is not None
+        and failure.hold_reason is not None
+        else None
+    )
     try:
         rebound = await service._durable_bridge.rebind_session_account(
             session_id=session.durable_session_id,
@@ -4011,6 +4024,7 @@ async def _persist_http_bridge_replacement_account(
             owner_epoch=session.durable_owner_epoch,
             account_id=account_id,
             clear_continuity=True,
+            rejected_operation_id=rejected_operation_id,
         )
     except Exception as exc:
         raise ProxyResponseError(
@@ -5085,6 +5099,7 @@ def _log_http_bridge_event(
         "owner_mismatch",
         "owner_forward_fail",
         "owner_unavailable_replay_rejected",
+        "owner_retire_skipped",
         "missing_response_created_timeout",
         "prompt_cache_locality_miss",
         "reallocation_orphan",

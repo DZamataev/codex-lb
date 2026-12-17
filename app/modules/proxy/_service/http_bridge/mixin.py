@@ -2399,7 +2399,7 @@ class _HTTPBridgeMixin(
                 session.headers = {
                     key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
                 }
-            await _persist_http_bridge_replacement_account(self, session, account.id)
+            await _persist_http_bridge_replacement_account(self, session, account.id, request_state)
             try:
                 await old_upstream.close()
             except Exception:

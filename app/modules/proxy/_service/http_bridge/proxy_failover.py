@@ -21,6 +21,12 @@ from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error
 from app.modules.proxy.load_balancer import AccountLease
 
 
+class MemberSendRefused(ProxyResponseError):
+    """The final local eligibility check stopped this create before dispatch."""
+
+    retry_text: str | None = None
+
+
 async def drain_deferred_member_health(
     service: _HTTPBridgeServiceProtocol, lifecycle: _DeferredAccountBackoffLifecycle
 ) -> None:

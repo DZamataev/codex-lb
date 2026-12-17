@@ -137,7 +137,7 @@ from app.modules.proxy._service.http_bridge.owner_forwarding import (
     _owner_forward_failure_was_pre_dispatch,
 )
 from app.modules.proxy._service.http_bridge.owner_replay import retains_owner_bound_tool_context
-from app.modules.proxy._service.http_bridge.proxy_failover import drain_deferred_member_health
+from app.modules.proxy._service.http_bridge.proxy_failover import MemberSendRefused, drain_deferred_member_health
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_local_failure_fence,
     _http_bridge_quarantine_clear_fence,
@@ -350,7 +350,7 @@ _RESPONSE_CREATE_GATE_RETRY_SLEEP_SECONDS = 10.0
 # Why a cross-account replay of an unavailable owner's turn was refused. The
 # recovery gate is a conjunction of independent proofs, so a bare ``False``
 # cannot say which one held; these name them for
-# ``owner_unavailable_replay_rejected``.
+# ``owner_retire_skipped``.
 _AccountNeutralReplayRejection = Literal[
     "file_bound",
     "no_durable_lookup",
@@ -379,6 +379,34 @@ _DEAD_CLIENT_ANCHOR_MESSAGE = (
     "The account that owns this conversation is no longer available; "
     "resend the full conversation history or start a new conversation."
 )
+
+
+@dataclasses.dataclass(slots=True)
+class _OwnerDecision:
+    key: _HTTPBridgeSessionKey | None = None
+    account_id: str | None = None
+    model: str | None = None
+    skip_reason: str | None = None
+
+    def begin(
+        self, key: _HTTPBridgeSessionKey, account_id: str | None, model: str | None, reason: str | None = None
+    ) -> None:
+        self.key, self.account_id, self.model, self.skip_reason = key, account_id, model, reason
+
+    def finish(self, outcome: str, replacement: str | None = None) -> None:
+        if self.key is None:
+            return
+        _log_http_bridge_event(
+            "owner_retire_skipped" if self.skip_reason else "owner_retired_on_request",
+            self.key,
+            account_id=self.account_id,
+            model=self.model,
+            detail=f"reason={self.skip_reason}" if self.skip_reason else f"outcome={outcome} replacement={replacement}",
+            cache_key_family=self.key.affinity_kind,
+            model_class=_extract_model_class(self.model) if self.model else None,
+            owner_check_applied=True,
+        )
+        self.key = None
 
 
 class _DeadClientAnchorError(ProxyResponseError):
@@ -797,7 +825,7 @@ def _http_bridge_can_replace_retired_gate_session(
     # not disqualify replacement on its own.
     code, _message = _proxy_error_code_message(exc)
     return (
-        code == "response_create_gate_timeout"
+        (code == "response_create_gate_timeout" or (isinstance(exc, MemberSendRefused) and exc.retry_text is not None))
         and session.closed
         and session.key.strength == "hard"
         and not request_was_enqueued
@@ -1640,6 +1668,7 @@ class _HTTPBridgeStreamingMixin:
         deferred_account_backoff_tracker: _DeferredAccountBackoffTracker | None = None,
         bridge_payload: JsonObject | None = None,
         _denied_anchor_request_id: str | None = None,
+        owner_decision: _OwnerDecision,
     ) -> AsyncIterator[str]:
         scheduler = scheduler_for(self)
         clock = clock_for(self)
@@ -2655,16 +2684,8 @@ class _HTTPBridgeStreamingMixin:
             rejection: _AccountNeutralReplayRejection,
         ) -> None:
             _record_continuity_replay_rejected(surface="http_bridge", reason=rejection)
-            _log_http_bridge_event(
-                "owner_unavailable_replay_rejected",
-                bridge_session_key,
-                account_id=request_state.preferred_account_id,
-                model=payload.model,
-                detail=f"reason={rejection}",
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
-            )
+            reason = "client_anchor" if payload.previous_response_id else f"proof_rejected:{rejection}"
+            owner_decision.begin(bridge_session_key, request_state.preferred_account_id, payload.model, reason)
 
         def apply_client_history_checkpoint(state: _WebSocketRequestState) -> None:
             nonlocal projected_client_history_checkpoint
@@ -2773,9 +2794,18 @@ class _HTTPBridgeStreamingMixin:
                 or _http_bridge_is_continuity_owner_policy_conflict(exc)
             ):
                 return False
-            if payload.previous_response_id is not None or rewritten_file_account_id is not None:
+            if owner_decision.key is None:
+                owner_decision.begin(
+                    bridge_session_key, request_state.preferred_account_id, payload.model, "no_durable_lookup"
+                )
+            if payload.previous_response_id is not None:
+                owner_decision.skip_reason = "client_anchor"
+                return False
+            if rewritten_file_account_id is not None:
+                owner_decision.skip_reason = "file_bound"
                 return False
             if durable_full_resend_requires_bridge_owner:
+                owner_decision.skip_reason = "proof_rejected:owner_bound"
                 # This unanchored body is authorized only for its durable
                 # owner. Account-neutral recovery has its own projection
                 # and eligibility check; retirement cannot bypass them.
@@ -2787,15 +2817,19 @@ class _HTTPBridgeStreamingMixin:
                 # ``no_durable_lookup`` shape tracked separately.
                 return False
             if durable_lookup.account_id != retiring_account_id:
+                owner_decision.skip_reason = "cas_lost"
                 return False
             # A raw response-owned-output refusal is authoritative: the body
             # must not be rebuilt and retried on another account, so the
             # owner-retirement rebind is closed to it too.
             if durable_full_resend_raw_response_owned_rejection:
+                owner_decision.skip_reason = "proof_rejected:account_scoped_input"
                 return False
             # Releasing the owner also releases its conversation anchor. Only a
             # context-preserving client resend can stand alone on its replacement.
-            if not durable_full_resend_allows_account_neutral_replay():
+            rejection = classify_account_neutral_replay_rejection()
+            if rejection is not None:
+                owner_decision.skip_reason = f"proof_rejected:{rejection}"
                 return False
             assert durable_full_resend_fresh_payload is not None
             owner_retirement_attempted = True
@@ -2810,17 +2844,9 @@ class _HTTPBridgeStreamingMixin:
                 ),
             )
             if not retired:
+                owner_decision.skip_reason = "owner_available"
                 return False
-            _log_http_bridge_event(
-                "owner_retired_on_request",
-                bridge_session_key,
-                account_id=retiring_account_id,
-                model=payload.model,
-                detail="outcome=rebind_without_anchor",
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
-            )
+            owner_decision.begin(bridge_session_key, retiring_account_id, payload.model)
             effective_payload = durable_full_resend_fresh_payload
             proxy_injected_previous_response_id = False
             request_state, text_data = prepare_bridge_request(effective_payload)
@@ -2881,22 +2907,15 @@ class _HTTPBridgeStreamingMixin:
             # its anchor would throw away recoverable continuity.
             if not await self._durable_bridge.retire_continuity_owner_if_unavailable(
                 session_id=anchor_lookup.session_id,
+                client_anchor=True,
                 expected_account_id=retiring_account_id,
                 recovery_deadline_epoch=int(
                     clock.time() + max(0.0, request_deadline - clock.monotonic()),
                 ),
             ):
                 return None
-            _log_http_bridge_event(
-                "dead_anchor_owner_retired",
-                bridge_session_key,
-                account_id=retiring_account_id,
-                model=payload.model,
-                detail="outcome=report_bridge_previous_response_not_found",
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
-            )
+            owner_decision.begin(bridge_session_key, retiring_account_id, payload.model)
+            owner_decision.finish("report_bridge_previous_response_not_found")
             return _DeadClientAnchorError()
 
         def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
@@ -2954,15 +2973,18 @@ class _HTTPBridgeStreamingMixin:
                 request_state.operation_persisted_response_id if preserve_operation_identity else None
             )
             failed_owner_id = request_state.preferred_account_id
-            _log_http_bridge_event(
-                event,
-                bridge_session_key,
-                account_id=failed_owner_id,
-                model=payload.model,
-                detail=detail,
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-            )
+            if event == "owner_unavailable_fresh_resend":
+                owner_decision.begin(bridge_session_key, failed_owner_id, payload.model)
+            else:
+                _log_http_bridge_event(
+                    event,
+                    bridge_session_key,
+                    account_id=failed_owner_id,
+                    model=payload.model,
+                    detail=detail,
+                    cache_key_family=bridge_session_key.affinity_kind,
+                    model_class=_extract_model_class(payload.model) if payload.model else None,
+                )
             if failed_owner_id is not None:
                 fresh_replay_excluded_account_ids.add(failed_owner_id)
             session_creation_headers = without_http_bridge_session_affinity_headers(session_creation_headers)
@@ -3026,16 +3048,6 @@ class _HTTPBridgeStreamingMixin:
             and dead_owner_process_epoch_mismatch
             and durable_full_resend_allows_account_neutral_replay()
         ):
-            _log_http_bridge_event(
-                "dead_owner_fresh_resend",
-                bridge_session_key,
-                account_id=request_state.preferred_account_id,
-                model=payload.model,
-                detail="outcome=projected_plaintext_full_resend_without_anchor",
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
-            )
             switch_to_account_neutral_replay()
 
         anchor_lookup = durable_lookup or durable_model_transition_lookup
@@ -3046,15 +3058,8 @@ class _HTTPBridgeStreamingMixin:
             and continuity_preferred_account_id in (None, anchor_lookup.retired_account_id)
             and rewritten_file_account_id is None
         ):
-            _log_http_bridge_event(
-                "dead_anchor_owner_already_retired",
-                bridge_session_key,
-                account_id=request_state.preferred_account_id,
-                model=payload.model,
-                detail="outcome=report_bridge_previous_response_not_found",
-                cache_key_family=bridge_session_key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
+            owner_decision.begin(
+                bridge_session_key, request_state.preferred_account_id, payload.model, "already_retired"
             )
             _record_continuity_fail_closed(
                 surface="http_bridge",
@@ -3235,17 +3240,10 @@ class _HTTPBridgeStreamingMixin:
                             raise
                         continue
                     raise
-                _log_http_bridge_event(
-                    "owner_unavailable_fresh_resend",
-                    bridge_session_key,
-                    account_id=request_state.preferred_account_id,
-                    model=payload.model,
-                    detail="outcome=fresh_full_resend_without_anchor",
-                    cache_key_family=bridge_session_key.affinity_kind,
-                    model_class=_extract_model_class(payload.model) if payload.model else None,
-                )
                 switch_to_account_neutral_replay()
                 continue
+            if not isinstance(session_or_forward, _HTTPBridgeOwnerForward):
+                owner_decision.finish("rebind_projected", session_or_forward.account.id)
             break
 
         async def reject_abandoned_delta(
@@ -3555,16 +3553,17 @@ class _HTTPBridgeStreamingMixin:
                 else:
                     recover_event = "bootstrap_rebind_local"
                     recover_detail = "outcome=local_bootstrap_after_forward_failure"
-                _log_http_bridge_event(
-                    recover_event,
-                    bridge_session_key,
-                    account_id=None,
-                    model=effective_payload.model,
-                    detail=recover_detail,
-                    cache_key_family=bridge_session_key.affinity_kind,
-                    model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
-                    owner_check_applied=True,
-                )
+                if not owner_forward_fresh_replay:
+                    _log_http_bridge_event(
+                        recover_event,
+                        bridge_session_key,
+                        account_id=None,
+                        model=effective_payload.model,
+                        detail=recover_detail,
+                        cache_key_family=bridge_session_key.affinity_kind,
+                        model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
+                        owner_check_applied=True,
+                    )
                 if should_attempt_bootstrap_rebind and drain_refusal:
                     await reject_abandoned_delta(
                         None, rebind_key, effective_payload, effective_payload.previous_response_id is not None
@@ -3666,6 +3665,7 @@ class _HTTPBridgeStreamingMixin:
                         if clock.monotonic() >= request_deadline:
                             raise
                         continue
+                    owner_decision.finish("rebind_projected", session.account.id)
                     break
                 _record_bridge_reattach(
                     path=(
@@ -4338,12 +4338,18 @@ class _HTTPBridgeStreamingMixin:
                 request_state=request_state,
                 request_was_enqueued=request_was_enqueued,
             ):
+                member_refused = isinstance(exc, MemberSendRefused) and exc.retry_text is not None
+                if isinstance(exc, MemberSendRefused) and exc.retry_text is not None:
+                    text_data = request_state.request_text = exc.retry_text
+                    request_state.replay_count += 1
                 _log_http_bridge_event(
-                    "replace_retired_gate",
+                    "replace_unsent_member" if member_refused else "replace_retired_gate",
                     session.key,
                     account_id=session.account.id,
                     model=effective_payload.model,
-                    detail="reason=response_create_gate_timeout_stuck_pending",
+                    detail="reason=member_held"
+                    if member_refused
+                    else "reason=response_create_gate_timeout_stuck_pending",
                     cache_key_family=session.key.affinity_kind,
                     model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
                     owner_check_applied=True,
@@ -5131,7 +5137,9 @@ class _HTTPBridgeStreamingMixin:
     ) -> AsyncGenerator[str, None]:
         """Run one bridge request and release its process-level anchor pins."""
         request_id = ensure_request_id()
+        decision = _OwnerDecision()
         inner_stream = self._stream_via_http_bridge_impl(
+            owner_decision=decision,
             *args,
             _denied_anchor_request_id=request_id,
             **kwargs,
@@ -5139,7 +5147,11 @@ class _HTTPBridgeStreamingMixin:
         try:
             async for event_block in inner_stream:
                 yield event_block
+        except (asyncio.CancelledError, GeneratorExit):
+            decision.finish("cancelled")
+            raise
         finally:
+            decision.finish("replacement_unavailable")
             try:
                 await inner_stream.aclose()
             finally:

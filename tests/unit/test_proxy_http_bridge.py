@@ -60959,8 +60959,11 @@ async def test_account_neutral_recovery_submit_records_generated_turn_state_alia
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rebind_projected", "replacement_unavailable", "cancelled"])
 async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
 ) -> None:
     """``retire_unavailable_continuity_owner`` rebuilds the request state with
     ``prepare_bridge_request`` after dropping the proxy-injected anchor; the
@@ -61028,7 +61031,15 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
         503,
         proxy_service.openai_error("continuity_owner_policy_conflict", "owner excluded by policy"),
     )
-    get_or_create = AsyncMock(side_effect=[owner_unavailable, session])
+    replacement = {
+        "rebind_projected": session,
+        "replacement_unavailable": proxy_service.ProxyResponseError(
+            502, proxy_service.openai_error("server_error", "no replacement")
+        ),
+        "cancelled": asyncio.CancelledError(),
+    }[outcome]
+    get_or_create = AsyncMock(side_effect=[owner_unavailable, replacement])
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
 
     async def fake_stream_http_bridge_session_events(
         session: proxy_service._HTTPBridgeSession,
@@ -61070,20 +61081,27 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
     monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
     monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
 
-    async for _chunk in service.stream_http_responses(
-        payload,
-        {},
-        codex_session_affinity=True,
-        propagate_http_errors=False,
-        openai_cache_affinity=False,
-        api_key=None,
-        api_key_reservation=None,
-        suppress_text_done_events=False,
-        downstream_turn_state=turn_state,
-        downstream_turn_state_synthesized=True,
-    ):
-        pass
+    expected = {"replacement_unavailable": proxy_service.ProxyResponseError, "cancelled": asyncio.CancelledError}
+    with pytest.raises(expected[outcome]) if outcome in expected else nullcontext():
+        async for _chunk in service.stream_http_responses(
+            payload,
+            {},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            downstream_turn_state=turn_state,
+            downstream_turn_state_synthesized=True,
+        ):
+            pass
 
+    decisions = [r.getMessage() for r in caplog.records if "event=owner_retire" in r.getMessage()]
+    assert len(decisions) == 1
+    selected = session.account.id if outcome == "rebind_projected" else None
+    assert f"outcome={outcome} replacement={selected}" in decisions[0]
+    assert turn_state not in decisions[0]
     assert retire.await_count == 1
     assert get_or_create.await_count == 2
     assert len(prepared_states) >= 2
