@@ -1020,3 +1020,37 @@ async def test_a_newer_positive_poll_clears_only_a_poll_written_limit(db_setup, 
     else:
         # A request confirmed a key limit: no poll may lift it.
         assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+
+
+def _awaiting_auth_check():
+    return _member(hold_reason=MemberHoldReason.AUTH, hold_until=int(time.time()) - 1)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_positive_recovery_poll_clears_an_older_recovery_polls_limit(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+    await _poll_race(monkeypatch, [_own(0), _own(5)], commit_order=[0, 1])
+    assert member_hold(await _load_member()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_newer_exhausted_recovery_poll_holds_after_an_older_one_cleared_the_auth_hold(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+    await _poll_race(monkeypatch, [_own(5), _own(0, reset_in=86400)], commit_order=[0, 1])
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+    assert hold.until and hold.until <= int(time.time()) + 86400
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_poll_never_clears_an_auth_hold_placed_after_it_started(db_setup, monkeypatch):
+    await _seed(_awaiting_auth_check())
+
+    async def escalate():
+        assert await apply_member_hold(
+            _MEMBER_ID, generation=0, hold_version=0, reason=MemberHoldReason.AUTH, recovery=True
+        )
+
+    await _poll_race(monkeypatch, [_own(5)], commit_order=[0], before_commits=escalate)
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.AUTH and hold.level == 2
