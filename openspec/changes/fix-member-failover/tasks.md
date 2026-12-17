@@ -18,4 +18,4 @@
 - [x] 2.7 Delta specs for routing capabilities
 
 ## Verification
-- [ ] 3.1 Full `uv run pytest` (throwaway DB), `make lint`, `uv run ty check`, frontend tests and lint, `openspec validate fix-member-failover --strict`
+- [x] 3.1 Full `uv run pytest` (throwaway DB), `make lint`, `uv run ty check`, frontend tests and lint, `openspec validate fix-member-failover --strict`
