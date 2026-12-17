@@ -383,8 +383,9 @@ def test_keyed_direct_member_failover_moves_only_fail_over_refusals(app_instance
                     assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "r2"
                     assert selected == [MEMBER_ID, CHATGPT_ID]
                     assert len(member.sent_text) == len(fallback.sent_text) == 1
-                elif mode == "overloaded":
-                    # Base (f91059b97) capacity replay, unchanged: the hard Codex session re-selects its owner.
+                elif mode in {"overloaded", "rate_limited"}:
+                    # Base (f91059b97) handling, unchanged for codes the member contract leaves to it:
+                    # the replay re-selects the hard Codex session's owner, /v1 moves.
                     assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "r2"
                     assert selected == [MEMBER_ID, MEMBER_ID if path == _PATH else CHATGPT_ID]
                 else:

@@ -125,7 +125,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_session_durable_lease,
     _release_http_bridge_unanchored_handoff,
 )
-from app.modules.proxy._service.http_bridge.proxy_failover import MemberSendRefused
+from app.modules.proxy._service.http_bridge.proxy_failover import MEMBER_BASE_RETRY_CODES, MemberSendRefused
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_poison_quarantined,
     _record_http_bridge_quarantine_wedged_pending,
@@ -5027,9 +5027,9 @@ class _HTTPBridgeRequestSubmitMixin:
             account_bound_replay = False
             member_retry_text: str | None = None
             failure = request_state.member_failure
-            # Overload keeps the capacity rule every account has (no member gate).
+            # Codes the member contract leaves to existing handling skip the member gate.
             if is_member_account(session.account) and not (
-                failure is not None and failure.code == "server_is_overloaded"
+                failure is not None and failure.code in MEMBER_BASE_RETRY_CODES
             ):
                 # C3: only a member's fail-over refusal of an unanchored first turn moves; anything else surfaces.
                 if failure is None or not failure.fails_over:

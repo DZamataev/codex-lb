@@ -81,6 +81,8 @@ def _app(origin: _Origin, name: str) -> web.Application:
         events: list[dict[str, Any]]
         if origin.mode == "overloaded":
             events = [{"type": "error", "status": 503, "error": {"code": "proxy_overloaded", "message": "busy"}}]
+        elif origin.mode == "rate_limited":
+            events = [{"type": "error", "status": 429, "error": {"code": "rate_limit_exceeded", "message": "Slow down"}}]
         elif origin.mode == "model":
             events = [{"type": "error", "status": 503, "error": {"code": "no_plan_support_for_model", "message": "x"}}]
         elif origin.mode == "security":
@@ -722,6 +724,7 @@ async def test_codex_hard_session_member_rejection(
         "soft_queued",
         "model",
         "overloaded",
+        "rate_limited",
         "close",
         "echo_key",
         "visible_then_no_accounts",
@@ -765,9 +768,9 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
             return state, text
 
         monkeypatch.setattr(proxy_module.ProxyService, "_prepare_http_bridge_request", prepare_operation)
-    # "overloaded" keeps base (f91059b97) handling: the capacity retry every account has moves a fresh turn.
-    retry = mode in {"operation", "project", "model", "overloaded"} or queued
-    member.mode = mode if mode in {"model", "overloaded"} else "frame_429" if retry else mode
+    # "overloaded" and "rate_limited" keep base (f91059b97) handling: the retry every account has moves a fresh turn.
+    retry = mode in {"operation", "project", "model", "overloaded", "rate_limited"} or queued
+    member.mode = mode if mode in {"model", "overloaded", "rate_limited"} else "frame_429" if retry else mode
     payload = {"model": MODEL, "instructions": "hi", "input": items, "stream": True}
     if mode == "soft_queued":
         payload["prompt_cache_key"] = "soft-member"  # a soft key: no durable claim to release

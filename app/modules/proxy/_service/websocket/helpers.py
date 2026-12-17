@@ -254,6 +254,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _trim_http_bridge_previous_response_input_items as _trim_http_bridge_previous_response_input_items,
 )
+from app.modules.proxy._service.http_bridge.proxy_failover import MEMBER_BASE_RETRY_CODES
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
 )
@@ -1128,11 +1129,9 @@ def _websocket_precreated_retry_error_code(
     if request_state is None:
         return None
     if member and not _websocket_member_refusal_may_move(request_state):
-        # Overload keeps the capacity rule every account has; other member outcomes are ambiguous.
-        code = _websocket_precreated_retry_error_code(
-            request_state, event_type=event_type, payload=payload, has_other_pending_requests=has_other_pending_requests
-        )
-        return code if code == "server_is_overloaded" else None
+        failure = request_state.member_failure
+        if failure is None or failure.code not in MEMBER_BASE_RETRY_CODES:
+            return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
         # An accepted response is only replayable under the output-free
         # capacity rule; every pre-created classifier below refuses it.

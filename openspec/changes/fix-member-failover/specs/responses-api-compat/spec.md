@@ -25,9 +25,9 @@ On every transport, a movable first turn on a codex-lb member MUST be eligible f
 - **THEN** another eligible account serves the same request once
 - **AND** no hold or error penalty is recorded for the member
 
-#### Scenario: Member overload keeps the shared capacity rule
-- **WHEN** a member reports overload
-- **THEN** the proxy MUST apply the same capacity retry rule as for any other account, neither adding nor removing a retry
+#### Scenario: Member overload and plain rate limit keep existing handling
+- **WHEN** a member reports overload or a rate limit that is not an API-key limit
+- **THEN** the proxy MUST apply the same retry handling as for any other account, neither adding nor removing a retry
 
 #### Scenario: Newly claimed member becomes held in the queue
 - **WHEN** the bridge refuses a fresh attempt locally before dispatch
