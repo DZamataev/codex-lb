@@ -30,9 +30,12 @@ beyond the hold; (b) member's confirmed rejection from the closed list before an
 unpinned turn → retry once, operation identity kept, single settlement. The closed list is the existing
 `MEMBER_FAILOVER_CODES`: the hold codes `member_key_limit`, `member_auth_rejected` (401), `member_forbidden` (403),
 `member_no_accounts`, plus `member_model_unavailable` and `member_redirect_refused`, which fail over without a hold
-(as `add-codex-lb-upstream-members` already requires); `server_is_overloaded` keeps its existing handling;
-(c) ambiguous (close without events, timeouts, unknown terminal without output, visible output, a client-anchored
-follow-up) → no retry.
+(as `add-codex-lb-upstream-members` already requires); `server_is_overloaded` and a plain (non-key-limit)
+`rate_limit_exceeded` keep their existing handling. Forced HTTP keeps its existing bounded attempt budget for
+confirmed refusals (a refusal executes no work); (c) ambiguous (close without events, timeouts, unknown terminal,
+a terminal carrying output, visible output, a client-anchored follow-up) → no member-specific retry. Generic
+transport retry policies that apply to every account (for example the forced-HTTP retry of an idle first event)
+keep their existing handling.
 
 ## Evidence
 
