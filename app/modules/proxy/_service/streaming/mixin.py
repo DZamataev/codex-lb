@@ -229,7 +229,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _trim_http_bridge_previous_response_input_items as _trim_http_bridge_previous_response_input_items,
 )
-from app.modules.proxy._service.http_bridge.proxy_failover import member_refusal_reports_output
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
 )
@@ -289,7 +288,7 @@ from app.modules.proxy._service.streaming.helpers import (
 )
 from app.modules.proxy._service.streaming.helpers import _settle_background_ack as _settle_bg_ack
 from app.modules.proxy._service.streaming.protocol import _StreamingServiceProtocol
-from app.modules.proxy._service.streaming.retry import _StreamingRetryMixin
+from app.modules.proxy._service.streaming.retry import _stream_retry_allowed, _StreamingRetryMixin
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _REQUEST_TRANSPORT_WEBSOCKET,  # noqa: F401
@@ -728,12 +727,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                             _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE,
                             upstream_error,
                         )
-                    if (
-                        allow_retry
-                        and _facade()._should_retry_stream_error(code, error_message)
-                        # A member refusal whose own terminal already shows output is never re-sent.
-                        and not member_refusal_reports_output(settlement.member_failure, first_payload)
-                    ):
+                    if allow_retry and _stream_retry_allowed(code, error_message, settlement, first_payload):
                         raise _RetryableStreamError(code, upstream_error, exclude_account=True)
                 terminal_stream_error = _TerminalStreamError(error_code or code, upstream_error)
                 if allow_retry:
