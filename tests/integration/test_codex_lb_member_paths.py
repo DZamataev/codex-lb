@@ -82,7 +82,8 @@ def _app(origin: _Origin, name: str) -> web.Application:
         if origin.mode == "overloaded":
             events = [{"type": "error", "status": 503, "error": {"code": "proxy_overloaded", "message": "busy"}}]
         elif origin.mode == "rate_limited":
-            events = [{"type": "error", "status": 429, "error": {"code": "rate_limit_exceeded", "message": "Slow down"}}]
+            error = {"code": "rate_limit_exceeded", "message": "Slow down"}  # not an API-key limit
+            events = [{"type": "error", "status": 429, "error": error}]
         elif origin.mode == "model":
             events = [{"type": "error", "status": 503, "error": {"code": "no_plan_support_for_model", "message": "x"}}]
         elif origin.mode == "security":
