@@ -5332,6 +5332,9 @@ class _HTTPBridgeRequestSubmitMixin:
         *,
         error_message: str | None,
     ) -> Literal["not_replayable", "retried", "failed"]:
+        if is_member_account(session.account):
+            # A member's credential failure is a hold, never a ChatGPT refresh, re-send or permanent mark.
+            return "not_replayable"
         clock = clock_for(self)
         permanent_failure_code = _websocket_auth_failure_permanent_code(error_message)
         bound_to_current_account = request_state.replay_required_account_id == session.account.id

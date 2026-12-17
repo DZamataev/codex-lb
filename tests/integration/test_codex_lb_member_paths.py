@@ -84,6 +84,10 @@ def _app(origin: _Origin, name: str) -> web.Application:
         elif origin.mode == "rate_limited":
             error = {"code": "rate_limit_exceeded", "message": "Slow down"}  # not an API-key limit
             events = [{"type": "error", "status": 429, "error": error}]
+        elif origin.mode == "auth_typed":
+            # An unknown code typed as authentication: not a member refusal, and not a ChatGPT token to refresh.
+            error = {"type": "authentication_error", "code": "peer_failure", "message": "failed"}
+            events = [{"type": "error", "status": 400, "error": error}]
         elif origin.mode == "model":
             events = [{"type": "error", "status": 503, "error": {"code": "no_plan_support_for_model", "message": "x"}}]
         elif origin.mode == "security":
@@ -724,6 +728,7 @@ async def test_codex_hard_session_member_rejection(
         "session_header",
         "soft_queued",
         "catalog_queued",
+        "auth_typed",
         "model",
         "overloaded",
         "rate_limited",
@@ -803,7 +808,10 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
     else:
         assert chatgpt.requests == []
         assert "resp_chatgpt" not in response.text
-    if mode in {"close", "model"} or queued:
+    if mode == "auth_typed":
+        row = await _member_row()
+        assert row.status == AccountStatus.ACTIVE and row.deactivation_reason is None  # no permanent mark
+    if mode in {"close", "model", "auth_typed"} or queued:
         assert (await _member_row()).member_hold_reason is None  # model-unavailable fails over without penalty
 
 
