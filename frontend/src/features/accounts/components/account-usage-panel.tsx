@@ -269,8 +269,8 @@ function CodexLbMemberInfo({ account }: { account: AccountSummary }) {
       {catalog && catalog.state !== "ok" ? (
         <p className="text-amber-600 dark:text-amber-400">
           {t(`accounts.codexLbMember.catalog.${catalog.state}`)}
-          {lastError ? ` · ${t("accounts.codexLbMember.catalog.lastError", {
-            status: lastError.status || "",
+          {lastError ? ` · ${t(lastError.status ? "accounts.codexLbMember.catalog.lastError" : "accounts.codexLbMember.catalog.lastErrorNoStatus", {
+            status: lastError.status,
             kind: t(`accounts.codexLbMember.catalog.errors.${lastError.kind}`),
             time: formatDateTimeInline(lastError.at, dateDisplayFormat),
           })}` : null}

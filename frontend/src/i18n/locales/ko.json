@@ -116,6 +116,7 @@
   "accounts.codexLbMember.catalog.errors.server": "서버 오류",
   "accounts.codexLbMember.catalog.excluded": "이 워커는 새 요청에 이 멤버를 선택하지 않습니다",
   "accounts.codexLbMember.catalog.lastError": "마지막 확인 {{time}} ({{status}} {{kind}})",
+  "accounts.codexLbMember.catalog.lastErrorNoStatus": "마지막 확인 {{time}} ({{kind}})",
   "accounts.codexLbMember.catalog.missing": "모델 목록을 가져올 수 없습니다",
   "accounts.codexLbMember.catalog.stale": "모델 목록이 오래되었습니다",
   "accounts.codexLbMember.editAction": "codex-lb 업스트림 편집",

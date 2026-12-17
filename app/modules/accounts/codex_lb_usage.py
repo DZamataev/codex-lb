@@ -326,7 +326,8 @@ async def _apply_snapshot_hold(session: AsyncSession, account_id: str, effect: _
         return False
     now = int(time.time())
     current = member_hold(member)
-    if member.member_hold_version != effect.hold_version and (effect.recovery or current is None):
+    # The snapshot ordering check already proves this poll is the newest; only a recovery needs its exact hold.
+    if member.member_hold_version != effect.hold_version and effect.recovery:
         return False
     # The snapshot ordering check proves the age of poll holds only.
     from_poll = current is not None and current.version == member.member_hold_poll_version
@@ -349,9 +350,15 @@ async def _apply_snapshot_hold(session: AsyncSession, account_id: str, effect: _
         return False
     member.member_hold_reason, member.member_hold_until, member.member_hold_level = target or (None, None, 0)
     member.member_hold_version += 1
-    # Extending a concurrent request/catalog hold must not make it clearable by a late poll.
-    poll_only = remaining is None or from_poll or not remaining.is_active(now)
-    member.member_hold_poll_version = member.member_hold_version if target and poll_only else None
+    # Provenance follows the resulting key limit: this poll's, unless a request/catalog key limit is still active.
+    other_limit = (
+        remaining is not None
+        and remaining.reason is MemberHoldReason.KEY_LIMIT
+        and remaining.is_active(now)
+        and not from_poll
+    )
+    poll_limit = target is not None and target[0] == MemberHoldReason.KEY_LIMIT.value and not other_limit
+    member.member_hold_poll_version = member.member_hold_version if poll_limit else None
     return True
 
 

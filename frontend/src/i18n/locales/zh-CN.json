@@ -116,6 +116,7 @@
   "accounts.codexLbMember.catalog.errors.server": "服务器错误",
   "accounts.codexLbMember.catalog.excluded": "此工作进程不会为新请求选择该成员",
   "accounts.codexLbMember.catalog.lastError": "上次检查 {{time}}（{{status}} {{kind}}）",
+  "accounts.codexLbMember.catalog.lastErrorNoStatus": "上次检查 {{time}}（{{kind}}）",
   "accounts.codexLbMember.catalog.missing": "模型列表不可用",
   "accounts.codexLbMember.catalog.stale": "模型列表已过期",
   "accounts.codexLbMember.editAction": "编辑 codex-lb 上游",

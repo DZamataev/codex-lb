@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import aiohttp
 
@@ -35,14 +35,16 @@ from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.proxy_env import resolve_http_proxy_from_env
-from app.modules.accounts.codex_lb_member import MemberHoldReason
-from app.modules.proxy.codex_lb_errors import MemberFailure, member_failure_from_envelope
+
+if TYPE_CHECKING:
+    from app.modules.proxy.codex_lb_errors import MemberFailure
 
 logger = logging.getLogger(__name__)
 
 _FETCH_TIMEOUT_SECONDS = 15.0
 _CODEX_CONTROL_ORIGINATOR = "codex_cli_rs"
 _MODEL_DISCOVERY_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT_ENCODING})
+_MEMBER_ERROR_BODY_LIMIT = 16 * 1024
 _MEMBER_SLUG_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
@@ -259,17 +261,21 @@ class MemberModelFetchError(ModelFetchError):
 
 
 async def _member_model_error(resp: aiohttp.ClientResponse) -> MemberModelFetchError:
+    # Lazy: app/core must not import app/modules at import time.
+    from app.modules.accounts.codex_lb_member import MemberHoldReason
+    from app.modules.proxy.codex_lb_errors import member_failure_from_envelope
+
     if resp.status != 429:
         return MemberModelFetchError(resp.status)
     received_at = time.time()
     retry_after = _safe_retry_after_header(resp.headers)
     try:
         try:
-            body = await resp.content.readexactly(16 * 1024)
+            # One byte past the limit proves an oversized body; EOF before it is the whole body.
+            await resp.content.readexactly(_MEMBER_ERROR_BODY_LIMIT + 1)
+            return MemberModelFetchError(429)
         except asyncio.IncompleteReadError as exc:
             body = exc.partial
-        if not resp.content.at_eof():
-            return MemberModelFetchError(429)
         payload = json.loads(body)
     except (aiohttp.ClientError, OSError, ValueError, RecursionError):
         return MemberModelFetchError(429)

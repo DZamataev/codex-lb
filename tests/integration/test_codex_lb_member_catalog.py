@@ -41,7 +41,12 @@ from tests.integration.test_codex_lb_member_usage import _load_member
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
-_WEEKLY = "API key cost_usd weekly limit exceeded. Usage resets at 2026-12-24T06:38:34.710063Z."
+# A reset a week after the test run, so the message reset always falls inside the 35-day bound.
+_RESET = int(time.time()) + 7 * 86400
+_WEEKLY = (
+    "API key cost_usd weekly limit exceeded. Usage resets at "
+    f"{datetime.fromtimestamp(_RESET, tz=timezone.utc):%Y-%m-%dT%H:%M:%S}.710063Z."
+)
 _MODEL = "gpt-5.2"
 
 
@@ -72,6 +77,7 @@ async def _summary(client):
         (429, _body(_WEEKLY + _MEMBER_KEY), "key_limit"),
         (429, b"{bad", "rate_limit"),
         (429, _body() + b" " * 16384, "rate_limit"),
+        (429, _body() + b" " * (16384 - len(_body())), "key_limit"),
         (429, _body() + b" " * (16384 - len(_body())) + b"x", "rate_limit"),
         (401, _body(), "auth"),
         (403, _body(), "auth"),
@@ -86,6 +92,8 @@ async def test_catalog_http_failure(async_client, caplog, monkeypatch, status, b
         await response.write(body[:9])
         await asyncio.sleep(0)
         await response.write(body[9:])
+        await asyncio.sleep(0.05)  # the terminating chunk arrives after the whole body
+        await response.write_eof()
         return response
 
     app = web.Application()
@@ -95,7 +103,7 @@ async def test_catalog_http_failure(async_client, caplog, monkeypatch, status, b
         member = _member()
         member.upstream_base_url = origin
         await _seed(member)
-        reset = int(datetime.fromisoformat("2026-12-24T06:38:34.710063Z").timestamp())
+        reset = _RESET
         received = reset - 7 * 86400
         with monkeypatch.context() as patch, pytest.raises(MemberModelFetchError) as caught:
             patch.setattr(model_fetcher, "time", SimpleNamespace(time=lambda: received))
@@ -122,7 +130,7 @@ async def test_catalog_http_failure(async_client, caplog, monkeypatch, status, b
     if kind in {"key_limit", "auth"}:
         assert hold and hold.reason.value == kind and summary["memberHold"]["reason"] == kind
         if kind == "key_limit":
-            if _WEEKLY.encode() in body and now < reset <= now + 35 * 86400:
+            if _WEEKLY.encode() in body:
                 assert hold.until == reset
             else:
                 assert hold.until and now + 900 <= hold.until <= int(time.time()) + 900
