@@ -53,6 +53,7 @@ class MemberHoldReason(StrEnum):
 # Auth hold length per escalation level 1..5; the last step repeats.
 AUTH_HOLD_STEPS_SECONDS: Final = (60, 120, 300, 600, 1800)
 NO_CAPACITY_HOLD_SECONDS: Final = 60
+KEY_LIMIT_MAX_HOLD_SECONDS: Final = 35 * 24 * 3600
 # A member usage row older than this is unknown, never stale-but-counted.
 MEMBER_USAGE_FRESH_SECONDS: Final = 600
 MEMBER_UNARY_TIMEOUT: Final = aiohttp.ClientTimeout(total=30, connect=10)
@@ -263,6 +264,14 @@ def _request_hostname(value: str) -> str:
         return host.rstrip(".").lower()
 
 
+def key_limit_deadline(*reset_candidates: int | None, now: float, retry_after_at: int | None = None) -> int:
+    """First trustworthy reset or absolute Retry-After (fixed at receipt), otherwise a short hold."""
+    for until in (*reset_candidates, retry_after_at):
+        if type(until) is int and now < until <= now + KEY_LIMIT_MAX_HOLD_SECONDS:
+            return until
+    return int(now) + 60
+
+
 def _next_hold(
     current: MemberHold | None,
     *,
@@ -348,6 +357,7 @@ async def apply_member_hold(
                     Account.id == account_id,
                     Account.kind == ACCOUNT_KIND_CODEX_LB,
                     Account.upstream_key_generation == generation,
+                    Account.delete_requested_at.is_(None),
                 )
                 .execution_options(populate_existing=True)
             )
@@ -362,13 +372,25 @@ async def apply_member_hold(
                 return None
             computed = _next_hold(current, reason=reason, until=until, now=now, recovery=recovery)
             if computed is None:
-                return None
+                # A request can confirm a poll's limit without extending it. Protect it from a late positive poll.
+                if not (
+                    reason is MemberHoldReason.KEY_LIMIT
+                    and current is not None
+                    and current.reason is MemberHoldReason.KEY_LIMIT
+                    and account.member_hold_poll_version == stored_version
+                    and current.until is not None
+                    and until is not None
+                    and until > now
+                ):
+                    return None
+                computed = current.until, current.level
             hold_until, level = computed
             result = await session.execute(
                 update(Account)
                 .where(
                     Account.id == account_id,
                     Account.upstream_key_generation == generation,
+                    Account.delete_requested_at.is_(None),
                     Account.member_hold_version == stored_version,
                 )
                 .values(
@@ -376,6 +398,7 @@ async def apply_member_hold(
                     member_hold_until=hold_until,
                     member_hold_level=level,
                     member_hold_version=stored_version + 1,
+                    member_hold_poll_version=None,
                 )
                 .returning(Account.id)
             )
@@ -429,6 +452,7 @@ async def clear_member_hold(account_id: str, *, generation: int, hold_version: i
                 member_hold_until=None,
                 member_hold_level=0,
                 member_hold_version=hold_version + 1,
+                member_hold_poll_version=None,
             )
             .returning(Account.id)
         )

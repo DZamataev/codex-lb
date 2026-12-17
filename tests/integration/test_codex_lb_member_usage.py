@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from typing import cast
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from alembic import command
 from sqlalchemy import select, update
 
 from app.core.clients.model_fetcher import ModelFetchError, fetch_member_model_slugs
@@ -26,10 +29,11 @@ from app.core.openai.member_catalog import (
     store_member_catalog,
 )
 from app.core.openai.model_refresh_scheduler import _group_by_plan
+from app.db.migrate import _build_alembic_config, run_upgrade
 from app.db.models import Account, UsageHistory
 from app.db.session import SessionLocal
 from app.modules.accounts import codex_lb_usage
-from app.modules.accounts.codex_lb_member import MemberHoldReason, member_hold
+from app.modules.accounts.codex_lb_member import MemberHoldReason, apply_member_hold, member_hold
 from app.modules.accounts.codex_lb_usage import (
     _fetch_usage,
     _store_windows,
@@ -320,13 +324,14 @@ async def test_a_poll_with_a_replaced_key_writes_nothing(db_setup, monkeypatch):
                 .values(upstream_key_generation=Account.upstream_key_generation + 1)
             )
             await session.commit()
-        return 200, _payload(upstream=[_limit("7d", max_value=100, current=1, source="aggregate")])
+        return 200, _payload(limits=[_limit("weekly", max_value=100, current=100, source="api_key_limit")])
 
     monkeypatch.setattr(codex_lb_usage, "_fetch_usage", fetch_while_key_is_replaced)
 
     result = await refresh_member_usage(_MEMBER_ID)
 
     assert result.usage_written is False
+    assert member_hold(await _load_member()) is None
     assert await _rows(_MEMBER_ID) == {}
 
 
@@ -820,3 +825,138 @@ async def test_an_older_exhausted_reply_never_holds_a_member_a_newer_poll_saw_wi
 
     assert member_hold(await _load_member()) is None
     assert (await _latest(_MEMBER_ID, "secondary")).used_percent == pytest.approx(11.0)
+
+
+@pytest.mark.asyncio
+async def test_weekly_cost_limit_holds_member_without_displacing_aggregate_credits(db_setup, member_usage):
+    await _seed(_member())
+    reset = int(time.time()) + 604800
+    cost = {
+        "source": "api_key_limit",
+        "limit_type": "cost_usd",
+        "limit_window": "weekly",
+        "remaining_value": 0,
+        "reset_at": _iso(reset),
+    }
+    limits = [
+        _limit("daily", max_value=10, current=10, source="api_key_limit"),
+        cost,
+        {**cost, "remaining_value": -1, "reset_at": _iso(reset + 86400)},
+        {**cost, "reset_at": _iso(reset + 40 * 86400)},
+        {**cost, "model_filter": "gpt-5", "reset_at": _iso(reset + 100000)},
+        {**cost, "remaining_value": None},
+        {**cost, "remaining_value": 1},
+    ]
+    member_usage.append(
+        (200, _payload(limits=limits, upstream=[_limit("7d", max_value=37800, current=756, source="aggregate")]))
+    )
+    await refresh_member_usage(_MEMBER_ID)
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.KEY_LIMIT and hold.until == reset + 86400
+    row = (await _rows(_MEMBER_ID))["secondary"]
+    assert row.capacity_credits == 37800 and row.used_percent == pytest.approx(2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [MemberHoldReason.KEY_LIMIT, MemberHoldReason.AUTH])
+async def test_positive_poll_preserves_new_request_hold(db_setup, monkeypatch, reason):
+    await _seed(_member())
+
+    async def during_poll(origin, key):
+        assert await apply_member_hold(
+            _MEMBER_ID, generation=0, hold_version=0, reason=reason, until=int(time.time()) + 600
+        )
+        return 200, _payload(limits=[_limit("daily", max_value=10, current=1, source="api_key_limit")])
+
+    monkeypatch.setattr(codex_lb_usage, "_fetch_usage", during_poll)
+    await refresh_member_usage(_MEMBER_ID)
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is reason and hold.version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", ["empty", "missing", None, True, "0", float("inf"), float("nan")])
+async def test_unknown_limits_neither_place_nor_clear_a_hold(db_setup, member_usage, unknown):
+    await _seed(_member())
+    daily = _limit("daily", max_value=10, current=10, source="api_key_limit")
+    malformed = {**daily, "remaining_value": unknown}
+    if unknown == "missing":
+        del malformed["remaining_value"]
+    limits = [] if unknown == "empty" else [malformed, {**daily, "remaining_value": 1}]
+    member_usage.append((200, _payload(limits=limits)))
+    await refresh_member_usage(_MEMBER_ID)
+    assert member_hold(await _load_member()) is None
+    member_usage.append((200, _payload(limits=[daily])))
+    await refresh_member_usage(_MEMBER_ID)
+    await _expire_hold()
+    before = member_hold(await _load_member())
+    assert before is not None
+    member_usage.append((200, _payload(limits=limits)))
+    await refresh_member_usage(_MEMBER_ID)
+    assert member_hold(await _load_member()) == before
+
+
+@pytest.mark.asyncio
+async def test_auth_recovery_can_transition_directly_to_key_limit(db_setup, member_usage):
+    await _seed(_member(hold_reason=MemberHoldReason.AUTH, hold_until=int(time.time()) - 1))
+    member_usage.append((200, _payload(limits=[{"source": "api_key_limit", "remaining_value": 0}])))
+    now = int(time.time())
+    await refresh_member_usage(_MEMBER_ID)
+    hold = member_hold(await _load_member())
+    assert hold and hold.reason is MemberHoldReason.KEY_LIMIT
+    assert hold.until and now + 60 <= hold.until <= int(time.time()) + 60
+
+
+def test_member_hold_poll_version_migration(tmp_path):
+    path = tmp_path / "hold.sqlite"
+    url = f"sqlite+aiosqlite:///{path}"
+    parent = "20261217_000000_add_account_auto_preserve"
+    revision = "20261217_010000_add_member_hold_poll_version"
+    run_upgrade(url, parent, bootstrap_legacy=False)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("""INSERT INTO accounts
+            (id, email, plan_type, codex_installation_id, routing_policy, kind, access_token_encrypted,
+            refresh_token_encrypted, id_token_encrypted, last_refresh, created_at, status, limit_warmup_enabled,
+            security_work_authorized, delete_history_requested, member_hold_reason, member_hold_version)
+            VALUES ('m','member@example.com','codex_lb','uuid','normal','codex_lb',X'00',X'00',X'00',
+            CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'active',0,0,0,'key_limit',7)""")
+        db.commit()
+        for attempt in range(2):
+            run_upgrade(url, revision, bootstrap_legacy=False)
+            assert db.execute(
+                "SELECT member_hold_reason, member_hold_version, member_hold_poll_version FROM accounts"
+            ).fetchone() == ("key_limit", 7, None)
+            if attempt == 0:
+                command.downgrade(_build_alembic_config(url), parent)
+                assert "member_hold_poll_version" not in {row[1] for row in db.execute("PRAGMA table_info(accounts)")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_first", [False, True])
+async def test_poll_and_request_both_confirm_a_limit_before_a_positive_poll_finishes(db_setup, monkeypatch, poll_first):
+    await _seed(_member())
+    deadline = int(time.time()) + 600
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(origin, key):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return 200, _payload(limits=[{"source": "api_key_limit", "remaining_value": 0, "reset_at": _iso(deadline)}])
+        if poll_first:
+            release.set()
+            await older
+        assert await apply_member_hold(
+            _MEMBER_ID, generation=0, hold_version=0, reason=MemberHoldReason.KEY_LIMIT, until=deadline - 100
+        )
+        release.set()
+        await older
+        return 200, _payload(limits=[{"source": "api_key_limit", "remaining_value": 1}])
+
+    monkeypatch.setattr(codex_lb_usage, "_fetch_usage", fetch)
+    async with asyncio.TaskGroup() as group:
+        older = group.create_task(refresh_member_usage(_MEMBER_ID))
+        await started.wait()
+        await refresh_member_usage(_MEMBER_ID)
+    hold = member_hold(await _load_member())
+    assert hold and hold.until == deadline

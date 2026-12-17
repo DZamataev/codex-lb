@@ -5,6 +5,7 @@ from typing import Annotated, List, Literal
 
 from pydantic import AnyUrl, ConfigDict, Field, PrivateAttr, SecretStr, TypeAdapter, UrlConstraints, field_validator
 
+from app.core.openai.member_catalog import CatalogErrorKind, CatalogState
 from app.modules.shared.schemas import DashboardModel
 
 
@@ -77,6 +78,19 @@ class AccountAdditionalQuota(DashboardModel):
     routing_policy: str = Field(default="inherit", pattern=r"^(inherit|normal|burn_first|preserve)$")
     primary_window: AccountAdditionalWindow | None = None
     secondary_window: AccountAdditionalWindow | None = None
+
+
+class AccountCatalogError(DashboardModel):
+    status: int
+    kind: CatalogErrorKind
+    at: datetime
+
+
+class AccountMemberCatalog(DashboardModel):
+    state: CatalogState
+    fetched_at: datetime | None
+    model_count: int
+    last_error: AccountCatalogError | None
 
 
 class AccountMemberHold(DashboardModel):
@@ -154,6 +168,7 @@ class AccountSummary(DashboardModel):
     upstream_base_url: str | None = None
     api_key_configured: bool = False
     member_hold: AccountMemberHold | None = None
+    catalog: AccountMemberCatalog | None = None
     member_usage_stale_since: datetime | None = None
     auto_preserve_enabled: bool = False
     auto_preserve: AccountAutoPreserveStatus | None = None
@@ -442,6 +457,7 @@ class CodexLbMemberUpdateRequest(DashboardModel):
 
 
 class CodexLbMemberResponse(DashboardModel):
+    catalog: AccountMemberCatalog
     account_id: str
     alias: str
     upstream_base_url: str

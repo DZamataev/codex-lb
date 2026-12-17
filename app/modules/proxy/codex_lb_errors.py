@@ -39,9 +39,11 @@ from app.core.utils.sse import ParsedSseBlock, sse_block_with_payload
 from app.db.models import Account
 from app.modules.accounts.codex_lb_member import (
     ACCOUNT_KIND_CODEX_LB,
+    KEY_LIMIT_MAX_HOLD_SECONDS,
     MemberHold,
     MemberHoldReason,
     apply_member_hold,
+    key_limit_deadline,
     redact_member_secret,
 )
 
@@ -54,9 +56,6 @@ MEMBER_KEY_LIMIT_CODE: Final = "member_key_limit"
 MEMBER_MODEL_UNAVAILABLE_CODE: Final = "member_model_unavailable"
 MEMBER_REDIRECT_REFUSED_CODE: Final = "member_redirect_refused"
 _OVERLOADED_CODE: Final = "server_is_overloaded"
-
-# Without a reset time from the member, a key-limit hold lasts this long.
-_KEY_LIMIT_FALLBACK_HOLD_SECONDS: Final = 60
 
 _AUTH_CODES: Final = frozenset({"invalid_api_key", "authentication_error"})
 _MODEL_UNAVAILABLE_CODES: Final = frozenset(
@@ -71,8 +70,6 @@ _MODEL_UNAVAILABLE_CODES: Final = frozenset(
 # appends to it (``... Usage resets at 2026-12-16T00:00:00Z.``, proxy/api.py ``_enforce_request_limits``).
 _KEY_LIMIT_MESSAGE_RE: Final = re.compile(r"^API key \S+ \S+ limit exceeded")
 _KEY_LIMIT_RESET_RE: Final = re.compile(r"Usage resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z")
-# A key-limit deadline further out than this is not trusted; the short fallback hold applies instead.
-_KEY_LIMIT_MAX_HOLD_SECONDS: Final = 35 * 24 * 3600
 # Upper bound for any epoch value read from a peer before it is converted (year ~2100).
 _MAX_EPOCH_SECONDS: Final = 4_102_444_800
 # Internal keys on an attempt's health record (``UpstreamError``): the key-limit deadline and the key
@@ -159,17 +156,13 @@ def classify_member_failure(
     if code == "no_accounts":
         return MemberFailure(MEMBER_NO_ACCOUNTS_CODE, code, status, MemberHoldReason.NO_CAPACITY)
     if code == "rate_limit_exceeded" and message and _KEY_LIMIT_MESSAGE_RE.match(message):
-        return MemberFailure(
-            MEMBER_KEY_LIMIT_CODE,
-            code,
-            status,
-            MemberHoldReason.KEY_LIMIT,
-            hold_until=(
-                _valid_epoch(resets_at)
-                or _reset_from_key_limit_message(message)
-                or _retry_after_deadline(retry_after_seconds, received_at, retry_after_header)
-            ),
-        )
+        structured = _valid_epoch(resets_at)
+        message_reset = _reset_from_key_limit_message(message)
+        retry_at = _retry_after_deadline(retry_after_seconds, received_at, retry_after_header)
+        until = structured or message_reset or retry_at
+        if until is not None and received_at is not None and _valid_epoch(received_at) is not None:
+            until = key_limit_deadline(structured, message_reset, retry_after_at=retry_at, now=received_at)
+        return MemberFailure(MEMBER_KEY_LIMIT_CODE, code, status, MemberHoldReason.KEY_LIMIT, hold_until=until)
     if code in _MODEL_UNAVAILABLE_CODES:
         return MemberFailure(MEMBER_MODEL_UNAVAILABLE_CODE, code, status)
     if code == "proxy_overloaded":
@@ -231,7 +224,7 @@ def _retry_after_deadline(
             or isinstance(retry_after_seconds, bool)
             or not isinstance(retry_after_seconds, (int, float))
             or (isinstance(retry_after_seconds, float) and not math.isfinite(retry_after_seconds))
-            or not 0 < retry_after_seconds <= _KEY_LIMIT_MAX_HOLD_SECONDS
+            or not 0 < retry_after_seconds <= KEY_LIMIT_MAX_HOLD_SECONDS
             or isinstance(received_at, bool)
             or not isinstance(received_at, (int, float))
             or (isinstance(received_at, float) and not math.isfinite(received_at))
@@ -279,17 +272,17 @@ def member_health_error(error: Mapping[str, object], failure: object, account: o
     """The attempt's own health record: a key-limit deadline and the key generation it was seen under.
 
     ``account`` is the snapshot the attempt ran with (None when ``failure`` already names its
-    generation). Without a member key-limit failure the record is returned as given.
+    generation). Without a member hold the record is returned as given.
     """
     if not (
         isinstance(failure, MemberFailure)
-        and failure.hold_reason is MemberHoldReason.KEY_LIMIT
-        and failure.hold_until is not None
+        and failure.hold_reason is not None
         and (account is None or is_member_account(account))
     ):
         return cast(UpstreamError, error)
     record: dict[str, object] = dict(error)
-    record[_HOLD_UNTIL_KEY] = failure.hold_until
+    if failure.hold_until is not None:
+        record[_HOLD_UNTIL_KEY] = failure.hold_until
     record[_HOLD_GENERATION_KEY] = (
         failure.hold_generation
         if failure.hold_generation is not None
@@ -382,14 +375,11 @@ async def record_member_failure(account: Account, failure: MemberFailure, *, now
     """
     if failure.hold_reason is None:
         return None
+    if failure.hold_generation is not None and failure.hold_generation != account.upstream_key_generation:
+        return None
     until = None
     if failure.hold_reason is MemberHoldReason.KEY_LIMIT:
-        hold_until = failure.hold_until
-        same_key = failure.hold_generation is None or failure.hold_generation == account.upstream_key_generation
-        if same_key and hold_until is not None and now < hold_until <= now + _KEY_LIMIT_MAX_HOLD_SECONDS:
-            until = hold_until
-        else:
-            until = int(now) + _KEY_LIMIT_FALLBACK_HOLD_SECONDS
+        until = key_limit_deadline(failure.hold_until, now=now)
     try:
         hold = await apply_member_hold(
             account.id,
@@ -414,7 +404,7 @@ async def record_member_failure(account: Account, failure: MemberFailure, *, now
             hold.reason.value,
             hold.level,
             hold.until,
-            failure.raw_code,
+            failure.code,
         )
     return hold
 

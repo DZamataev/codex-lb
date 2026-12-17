@@ -172,6 +172,7 @@ class Account(Base):
     member_hold_until: Mapped[int | None] = mapped_column(Integer, nullable=True)
     member_hold_level: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     member_hold_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    member_hold_poll_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Automatic preserve on sustained own faults (app/modules/accounts/auto_preserve.py).
     # Opt-in per account (members default on); only faults at or after
     # ``auto_preserve_armed_at`` count. ``auto_preserved_at`` and the stats are

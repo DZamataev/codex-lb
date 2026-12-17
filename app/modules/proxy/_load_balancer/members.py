@@ -57,7 +57,12 @@ def without_uncatalogued_members(accounts: list[Account], model: str | None) -> 
     """Drop members whose own catalog lacks ``model`` (with no model, keep them all)."""
     if not model:
         return accounts
-    return [account for account in accounts if not is_codex_lb(account) or member_catalog_allows(account.id, model)]
+    return [
+        account
+        for account in accounts
+        if not is_codex_lb(account)
+        or member_catalog_allows(account.id, model, generation=account.upstream_key_generation)
+    ]
 
 
 def drop_routing_accounts(inputs: SelectionInputs, drop: Callable[[Account], bool]) -> SelectionInputs:
@@ -83,7 +88,11 @@ def drop_uncatalogued_routing(inputs: SelectionInputs, model: str | None) -> Sel
     if not model:
         return inputs
     return drop_routing_accounts(
-        inputs, lambda account: is_codex_lb(account) and not member_catalog_allows(account.id, model)
+        inputs,
+        lambda account: (
+            is_codex_lb(account)
+            and not member_catalog_allows(account.id, model, generation=account.upstream_key_generation)
+        ),
     )
 
 

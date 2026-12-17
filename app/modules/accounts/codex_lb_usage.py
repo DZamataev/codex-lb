@@ -6,7 +6,7 @@ the member origin and never calls the ChatGPT usage client with a member key.
 
 The poll also drives the member hold: it is the recovery check of an expired
 ``auth`` hold (success clears it, 401/403 escalates it), and an exhausted own
-daily credit limit places a ``key_limit`` hold until that limit resets.
+key limit places a ``key_limit`` hold until its bounded reset.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from app.modules.accounts.codex_lb_member import (
     _invalidate_member_routing,
     _next_hold,
     apply_member_hold,
+    key_limit_deadline,
     lock_member_key_generation,
     member_hold,
     member_http_kwargs,
@@ -81,7 +82,6 @@ class _CreditLimit:
     used_percent: float
     reset_at: int
     max_value: float
-    remaining: float
 
 
 async def refresh_member_usage(account_id: str) -> MemberPollResult:
@@ -120,16 +120,12 @@ async def refresh_member_usage(account_id: str) -> MemberPollResult:
         return MemberPollResult(usage_written=False, fetch_succeeded=False)
 
     now = time.time()
-    daily = _exhausted_daily_limit(payload, now=now)
     stored = await _store_windows(
         account_id,
         generation=generation,
         windows=member_usage_windows(payload, now=now),
         recorded_at=fetch_started_at,
-        hold_effect=_SnapshotHoldEffect(
-            recovery_hold_version=hold_version if recovery_check else None,
-            key_limit_until=None if daily is None else daily.reset_at,
-        ),
+        hold_effect=_snapshot_hold_effect(payload, now=now, hold_version=hold_version, recovery=recovery_check),
     )
     if stored is _Stored.KEY_REPLACED:
         # The key was replaced while the poll ran: its result belongs to the old key.
@@ -178,16 +174,6 @@ def _credit_limits(raw: object, *, source: str, now: float) -> dict[str, _Credit
     return limits
 
 
-def _exhausted_daily_limit(payload: Mapping[str, object], *, now: float) -> _CreditLimit | None:
-    for entry in _entries(payload.get("limits")):
-        if entry.get("source") != _OWN_SOURCE or entry.get("limit_window") != "daily":
-            continue
-        limit = _valid_credit_limit(entry, window="daily", now=now)
-        if limit is not None and limit.remaining <= 0:
-            return limit
-    return None
-
-
 def _entries(raw: object) -> Iterable[Mapping[str, object]]:
     if not isinstance(raw, list):
         return ()
@@ -203,13 +189,11 @@ def _valid_credit_limit(entry: Mapping[str, object], *, window: str, now: float)
     if max_value is None or max_value <= 0 or current is None or reset_at is None or reset_at <= now:
         return None
     current = min(max(current, 0.0), max_value)
-    remaining = _number(entry.get("remaining_value"))
     return _CreditLimit(
         window=window,
         used_percent=current / max_value * 100.0,
         reset_at=reset_at,
         max_value=max_value,
-        remaining=max_value - current if remaining is None else remaining,
     )
 
 
@@ -259,10 +243,32 @@ async def _fetch_usage(origin: str, key: str) -> tuple[int, Mapping[str, object]
 
 @dataclass(frozen=True, slots=True)
 class _SnapshotHoldEffect:
-    # ``member_hold_version`` observed at poll start when this poll is an expired auth hold's recovery check.
-    recovery_hold_version: int | None = None
-    # Reset of an exhausted own daily limit; None means the snapshot shows no exhausted daily limit.
-    key_limit_until: int | None = None
+    hold_version: int
+    recovery: bool
+    key_limit_until: int | None
+    positive: bool
+
+
+def _snapshot_hold_effect(
+    payload: Mapping[str, object], *, now: float, hold_version: int, recovery: bool
+) -> _SnapshotHoldEffect:
+    deadlines = []
+    seen = unknown = False
+    for entry in _entries(payload.get("limits")):
+        if entry.get("source") != _OWN_SOURCE or entry.get("model_filter") is not None:
+            continue
+        seen = True
+        remaining = _number(entry.get("remaining_value"))
+        if remaining is None:
+            unknown = True
+        elif remaining <= 0:
+            deadlines.append(key_limit_deadline(_epoch(entry.get("reset_at")), now=now))
+    return _SnapshotHoldEffect(
+        hold_version=hold_version,
+        recovery=recovery,
+        key_limit_until=max(deadlines, default=None),
+        positive=seen and not unknown and not deadlines,
+    )
 
 
 async def _store_windows(
@@ -312,15 +318,7 @@ async def _store_windows(
 
 
 async def _apply_snapshot_hold(session: AsyncSession, account_id: str, effect: _SnapshotHoldEffect) -> bool:
-    """Apply the hold this accepted snapshot implies, inside its own generation-locked transaction.
-
-    Committing the hold with the snapshot means only the newest stored snapshot
-    ever decides it: an older reply is rejected before it gets here, so it can
-    neither hold the member after a newer poll saw quota nor clear a newer hold.
-    The newest snapshot is authoritative for the key's daily limit: exhausted
-    places (or extends) ``key_limit``; not exhausted lifts an earlier one. A
-    successful recovery check clears an expired auth hold it observed.
-    """
+    """Reconcile the accepted poll under the generation lock, after the snapshot ordering check."""
     member = await session.scalar(
         select(Account).where(Account.id == account_id).execution_options(populate_existing=True)
     )
@@ -328,15 +326,14 @@ async def _apply_snapshot_hold(session: AsyncSession, account_id: str, effect: _
         return False
     now = int(time.time())
     current = member_hold(member)
+    if member.member_hold_version != effect.hold_version and (effect.recovery or current is None):
+        return False
+    # The snapshot ordering check proves the age of poll holds only.
+    from_poll = current is not None and current.version == member.member_hold_poll_version
     remaining = current
-    if (
-        current is not None
-        and effect.recovery_hold_version is not None
-        and current.version == effect.recovery_hold_version
-        and current.awaiting_check(now)
-    ):
+    if current is not None and effect.recovery and current.awaiting_check(now):
         remaining = None
-    elif current is not None and current.reason is MemberHoldReason.KEY_LIMIT and effect.key_limit_until is None:
+    elif current is not None and current.reason is MemberHoldReason.KEY_LIMIT and from_poll and effect.positive:
         remaining = None
     target: tuple[str, int | None, int] | None = (
         None if remaining is None else (remaining.reason.value, remaining.until, remaining.level)
@@ -352,6 +349,9 @@ async def _apply_snapshot_hold(session: AsyncSession, account_id: str, effect: _
         return False
     member.member_hold_reason, member.member_hold_until, member.member_hold_level = target or (None, None, 0)
     member.member_hold_version += 1
+    # Extending a concurrent request/catalog hold must not make it clearable by a late poll.
+    poll_only = remaining is None or from_poll or not remaining.is_active(now)
+    member.member_hold_poll_version = member.member_hold_version if target and poll_only else None
     return True
 
 
