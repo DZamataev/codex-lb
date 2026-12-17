@@ -280,7 +280,7 @@ _MEMBER_TERMINALS = {
 
 
 @pytest.mark.parametrize("path", [_PATH, "/v1/responses"])
-@pytest.mark.parametrize("mode", [*_MEMBER_TERMINALS, "visible"])
+@pytest.mark.parametrize("mode", [*_MEMBER_TERMINALS, "visible", "failed_usage", "failed_output"])
 def test_keyed_direct_member_failover_moves_only_fail_over_refusals(app_instance, monkeypatch, path, mode):
     import asyncio
 
@@ -322,6 +322,14 @@ def test_keyed_direct_member_failover_moves_only_fail_over_refusals(app_instance
 
     refusal = _ws_event({"type": "error", "status": status, "error": {"code": code, "message": message}})
     batch = [refusal]
+    if mode in {"failed_usage", "failed_output"}:
+        # A first terminal refusal (no_accounts) that itself proves the model ran.
+        failed: dict[str, object] = {"id": "r_member_ran", "status": "failed", "error": {"code": "no_accounts"}}
+        if mode == "failed_usage":
+            failed["usage"] = {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
+        else:
+            failed["output"] = [{"type": "message", "role": "assistant", "content": []}]
+        batch = [_ws_event({"type": "response.failed", "response": failed})]
     if mode == "visible":
         batch = [
             _ws_event({"type": "response.created", "response": {"id": "r_member", "status": "in_progress"}}),

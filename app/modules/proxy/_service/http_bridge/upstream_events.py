@@ -91,6 +91,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _schedule_http_bridge_background_cleanup,
     _signal_http_bridge_idle_replay_progress,
 )
+from app.modules.proxy._service.http_bridge.proxy_failover import member_refusal_reports_output
 from app.modules.proxy._service.http_bridge.quarantine import (
     _clear_http_bridge_quarantine,
     _http_bridge_local_failure_fence,
@@ -3295,6 +3296,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         pending_request is not matched_request_state for pending_request in session.pending_requests
                     ),
                 )
+                if member_refusal_reports_output(member_failure, payload):
+                    early_retry_error_code = None
                 reserve_terminal_for_model_capacity_retry = bool(
                     matched_request_state is not None
                     and early_retry_error_code is not None
@@ -3925,6 +3928,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             payload=payload,
             has_other_pending_requests=has_other_pending_requests,
         )
+        if member_refusal_reports_output(member_failure, payload):
+            retry_error_code = None
         auth_error_code = _websocket_precreated_auth_error_code(
             status_request_state,
             event_type=event_type,

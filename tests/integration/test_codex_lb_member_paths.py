@@ -84,6 +84,15 @@ def _app(origin: _Origin, name: str) -> web.Application:
         elif origin.mode == "rate_limited":
             error = {"code": "rate_limit_exceeded", "message": "Slow down"}  # not an API-key limit
             events = [{"type": "error", "status": 429, "error": error}]
+        elif origin.mode in {"failed_usage", "failed_output"}:
+            # A first terminal refusal that itself proves the model ran: never re-sent.
+            failed: dict[str, Any] = {"id": f"resp_{name}_ran", "status": "failed"}
+            failed["error"] = {"code": "no_accounts", "message": "No available accounts"}
+            if origin.mode == "failed_usage":
+                failed["usage"] = {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
+            else:
+                failed["output"] = [{"type": "message", "role": "assistant", "content": []}]
+            events = [{"type": "response.failed", "response": failed}]
         elif origin.mode == "auth_typed":
             # An unknown code typed as authentication: not a member refusal, and not a ChatGPT token to refresh.
             error = {"type": "authentication_error", "code": "peer_failure", "message": "failed"}
@@ -1127,3 +1136,27 @@ async def test_member_catalog_change_between_turns_stops_reuse(
     member_rows = [row for row in rows if row.account_id == MEMBER_ID]
     assert member_rows, "a local catalog miss keeps the member's row"
     assert all(r.continuity_abandoned_at is None and r.continuity_abandonment_scope is None for r in member_rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["bridge", "forced_http"])
+@pytest.mark.parametrize("mode", ["failed_usage", "failed_output"])
+async def test_member_refusal_with_output_in_its_first_terminal_is_not_resent(
+    async_client, app_instance, origins, monkeypatch, transport, mode
+):
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.mode = mode
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    policy = "always_websocket" if transport == "bridge" else "always_http"
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", policy)
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "x"}], "stream": True}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert len(member.requests) == 1, text
+    assert not chatgpt.requests, text
+    assert "resp_chatgpt" not in text
