@@ -26,9 +26,13 @@ The stale-owner sweep keeps `reset_at IS NULL OR reset_at < now` and its 6 h age
 row does not retire it.
 
 C3. Failure classes on a member attempt: (a) local failure before send/handshake → retry on fallback, no penalty
-beyond the hold; (b) member's confirmed rejection from the closed list (key-limit 429, 401/403, `no_accounts`)
-before any output → retry once, operation identity kept, single settlement; (c) ambiguous (close without events,
-unknown terminal without output, visible output) → no retry.
+beyond the hold; (b) member's confirmed rejection from the closed list before any output, on an unanchored and
+unpinned turn → retry once, operation identity kept, single settlement. The closed list is the existing
+`MEMBER_FAILOVER_CODES`: the hold codes `member_key_limit`, `member_auth_rejected` (401), `member_forbidden` (403),
+`member_no_accounts`, plus `member_model_unavailable` and `member_redirect_refused`, which fail over without a hold
+(as `add-codex-lb-upstream-members` already requires); `server_is_overloaded` keeps its existing handling;
+(c) ambiguous (close without events, timeouts, unknown terminal without output, visible output, a client-anchored
+follow-up) → no retry.
 
 ## Evidence
 
