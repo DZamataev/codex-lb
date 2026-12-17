@@ -5026,10 +5026,13 @@ class _HTTPBridgeRequestSubmitMixin:
                 return False
             account_bound_replay = False
             member_retry_text: str | None = None
-            if is_member_account(session.account):
-                # C3: only a member's closed-list refusal of an unanchored first turn moves; anything else surfaces.
-                failure = request_state.member_failure
-                if failure is None or failure.hold_reason is None:
+            failure = request_state.member_failure
+            # Overload keeps the capacity rule every account has (no member gate).
+            if is_member_account(session.account) and not (
+                failure is not None and failure.code == "server_is_overloaded"
+            ):
+                # C3: only a member's fail-over refusal of an unanchored first turn moves; anything else surfaces.
+                if failure is None or not failure.fails_over:
                     return False
                 member_retry_text = _fresh_member_retry_text(session, request_state)
                 if member_retry_text is None:

@@ -2,7 +2,7 @@
 
 ### Requirement: First-turn member rejection preserves one operation
 
-For native and v1 Responses, an otherwise movable first turn on a codex-lb member MUST be eligible for one retry on another eligible account after a local pre-send failure or a confirmed key-limit, authentication, forbidden or no-accounts rejection before output. The original or verified projected request MUST be account-neutral. The retry MUST retain operation identity and exclude the member immediately, even when recording its hold must wait for the single API-key settlement.
+On every transport, a movable first turn on a codex-lb member MUST be eligible for one retry on another eligible account after a local pre-send failure or a member fail-over refusal before output (key limit, authentication, forbidden, no accounts, model unavailable, refused redirect). The original or projected request MUST be account-neutral. The retry MUST keep operation identity and exclude the member at once, even while its hold waits for the single API-key settlement.
 
 #### Scenario: No eligible replacement
 - **WHEN** independent ownership, API-key scope, security or trusted-access restrictions exclude every fallback
@@ -19,6 +19,15 @@ For native and v1 Responses, an otherwise movable first turn on a codex-lb membe
 - **WHEN** a member closes after send without events, returns an unknown terminal error, or has produced visible output
 - **THEN** the proxy MUST NOT retry that attempt automatically
 - **AND** an idle close MUST NOT penalize the member
+
+#### Scenario: Member model unavailability moves without a penalty
+- **WHEN** a member answers a fresh first turn with model unavailability before output
+- **THEN** another eligible account serves the same request once
+- **AND** no hold or error penalty is recorded for the member
+
+#### Scenario: Member overload keeps the shared capacity rule
+- **WHEN** a member reports overload
+- **THEN** the proxy MUST apply the same capacity retry rule as for any other account, neither adding nor removing a retry
 
 #### Scenario: Newly claimed member becomes held in the queue
 - **WHEN** the bridge refuses a fresh attempt locally before dispatch

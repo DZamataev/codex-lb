@@ -81,6 +81,8 @@ def _app(origin: _Origin, name: str) -> web.Application:
         events: list[dict[str, Any]]
         if origin.mode == "overloaded":
             events = [{"type": "error", "status": 503, "error": {"code": "proxy_overloaded", "message": "busy"}}]
+        elif origin.mode == "model":
+            events = [{"type": "error", "status": 503, "error": {"code": "no_plan_support_for_model", "message": "x"}}]
         elif origin.mode == "security":
             # The member's own pool flagged the chat; only trusted-access accounts may take it.
             message = (
@@ -718,6 +720,8 @@ async def test_codex_hard_session_member_rejection(
         "queued",
         "session_header",
         "soft_queued",
+        "model",
+        "overloaded",
         "close",
         "echo_key",
         "visible_then_no_accounts",
@@ -761,8 +765,9 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
             return state, text
 
         monkeypatch.setattr(proxy_module.ProxyService, "_prepare_http_bridge_request", prepare_operation)
-    retry = mode in {"operation", "project"} or queued
-    member.mode = "frame_429" if retry else mode
+    # "overloaded" keeps base (f91059b97) handling: the capacity retry every account has moves a fresh turn.
+    retry = mode in {"operation", "project", "model", "overloaded"} or queued
+    member.mode = mode if mode in {"model", "overloaded"} else "frame_429" if retry else mode
     payload = {"model": MODEL, "instructions": "hi", "input": items, "stream": True}
     if mode == "soft_queued":
         payload["prompt_cache_key"] = "soft-member"  # a soft key: no durable claim to release
@@ -790,8 +795,8 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
     else:
         assert chatgpt.requests == []
         assert "resp_chatgpt" not in response.text
-    if mode == "close" or queued:
-        assert (await _member_row()).member_hold_reason is None
+    if mode in {"close", "model"} or queued:
+        assert (await _member_row()).member_hold_reason is None  # model-unavailable fails over without penalty
 
 
 @pytest.mark.asyncio

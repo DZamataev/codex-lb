@@ -673,15 +673,15 @@ def _websocket_affinity_may_resolve_hard_owner(affinity_policy: _AffinityPolicy)
 
 
 def _websocket_member_refusal_may_move(request_state: "_WebSocketRequestState") -> bool:
-    """C3(b): a member's closed-list refusal of an unanchored, unpinned turn before any output.
+    """A member's fail-over refusal (``MemberFailure.fails_over``) of an unanchored, unpinned turn before output.
 
-    Every other member outcome (overload, plain rate limit, model, timeout,
-    anything after ``response.created``) is ambiguous and is surfaced as is.
+    Hold codes, model-unavailable and redirect move like on forced HTTP; a
+    timeout, unknown terminal or anything after ``response.created`` does not.
     """
     failure = request_state.member_failure
     return (
         failure is not None
-        and failure.hold_reason is not None
+        and failure.fails_over
         and request_state.previous_response_id is None
         and request_state.response_id is None
         and request_state.awaiting_response_created
@@ -1128,7 +1128,11 @@ def _websocket_precreated_retry_error_code(
     if request_state is None:
         return None
     if member and not _websocket_member_refusal_may_move(request_state):
-        return None
+        # Overload keeps the capacity rule every account has; other member outcomes are ambiguous.
+        code = _websocket_precreated_retry_error_code(
+            request_state, event_type=event_type, payload=payload, has_other_pending_requests=has_other_pending_requests
+        )
+        return code if code == "server_is_overloaded" else None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
         # An accepted response is only replayable under the output-free
         # capacity rule; every pre-created classifier below refuses it.

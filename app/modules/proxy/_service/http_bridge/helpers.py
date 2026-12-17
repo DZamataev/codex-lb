@@ -4013,14 +4013,14 @@ async def _persist_http_bridge_replacement_account(
     if account_id == session.account.id or session.durable_session_id is None or session.durable_owner_epoch is None:
         return
     failure = request_state.member_failure if request_state is not None else None
-    # A member's confirmed refusal before output moves its registered operation with the session.
+    # A member's fail-over refusal before output moves its registered operation with the session.
     rejected_operation_id = (
         request_state.operation_id
         if request_state is not None
         and request_state.operation_registered
         and is_member_account(session.account)
         and failure is not None
-        and failure.hold_reason is not None
+        and failure.fails_over
         else None
     )
     try:

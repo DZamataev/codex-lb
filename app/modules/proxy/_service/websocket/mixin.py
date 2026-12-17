@@ -465,6 +465,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _websocket_event_upstream_error,
     _websocket_full_resend_conflicts_with_visible_pending,
     _websocket_input_items_are_self_contained_fresh_replay,
+    _websocket_member_refusal_may_move,
     _websocket_owner_switch_has_other_pending_requests,
     _websocket_precreated_auth_error_code,
     _websocket_precreated_replay_fallback_error,
@@ -6528,7 +6529,8 @@ class _WebSocketMixin:
                     _prepare_websocket_request_state_for_account_switch(request_state)
                 if request_state.previous_response_id is None and (
                     # A member's refusal already proved the turn movable; its deferred hold cannot steer selection.
-                    is_member_account(account) or _websocket_accepted_replay_may_exclude_account(request_state)
+                    (is_member_account(account) and _websocket_member_refusal_may_move(request_state))
+                    or _websocket_accepted_replay_may_exclude_account(request_state)
                 ):
                     # The turn failed before producing output on this account;
                     # move an anchorless, account-neutral replay to another one

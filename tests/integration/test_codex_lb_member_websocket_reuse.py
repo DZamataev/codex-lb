@@ -281,7 +281,7 @@ _MEMBER_TERMINALS = {
 
 @pytest.mark.parametrize("path", [_PATH, "/v1/responses"])
 @pytest.mark.parametrize("mode", [*_MEMBER_TERMINALS, "visible"])
-def test_keyed_direct_member_failover_is_closed_list_only(app_instance, monkeypatch, path, mode):
+def test_keyed_direct_member_failover_moves_only_fail_over_refusals(app_instance, monkeypatch, path, mode):
     import asyncio
 
     from sqlalchemy import select
@@ -297,7 +297,9 @@ def test_keyed_direct_member_failover_is_closed_list_only(app_instance, monkeypa
     from tests.integration.test_proxy_websocket_responses import _ws_event
 
     status, code, message = _MEMBER_TERMINALS.get(mode, _MEMBER_TERMINALS["key_limit"])
-    failover = mode in {"key_limit", "auth", "forbidden", "no_accounts"}
+    # MemberFailure.fails_over: the four hold codes and model-unavailable (no hold) move, like forced HTTP.
+    failover = mode in {"key_limit", "auth", "forbidden", "no_accounts", "model"}
+    held = failover and mode != "model"
     created_key: list[str] = []
 
     async def prepare():
@@ -351,7 +353,7 @@ def test_keyed_direct_member_failover_is_closed_list_only(app_instance, monkeypa
             hold_written.set()
 
     async def reservation_states():
-        if failover:
+        if held:
             await asyncio.wait_for(hold_written.wait(), timeout=5)
         for _ in range(100):  # settlement finishes after the terminal reaches the client
             async with SessionLocal() as session:
@@ -381,16 +383,23 @@ def test_keyed_direct_member_failover_is_closed_list_only(app_instance, monkeypa
                     assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "r2"
                     assert selected == [MEMBER_ID, CHATGPT_ID]
                     assert len(member.sent_text) == len(fallback.sent_text) == 1
+                elif mode == "overloaded":
+                    # Base (f91059b97) capacity replay, unchanged: the hard Codex session re-selects its owner.
+                    assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "r2"
+                    assert selected == [MEMBER_ID, MEMBER_ID if path == _PATH else CHATGPT_ID]
                 else:
                     assert selected == [MEMBER_ID]
                     assert not fallback.sent_text
                     assert disconnect or events[-1]["type"] in {"error", "response.failed"}
             states = client.portal.call(reservation_states)
             assert len(states) == 1 and states[0] != "reserved"  # settled exactly once
-            if failover:
+            if held:
                 # The member's hold was written once, after the single settlement.
                 assert reservations_at_hold == [states]
                 assert client.portal.call(_member_row).member_hold_reason is not None
+            elif failover:
+                assert reservations_at_hold == []  # model-unavailable: no penalty
+                assert client.portal.call(_member_row).member_hold_reason is None
         finally:
             clear_member_catalogs()
             get_routing_availability_cache().reset()
