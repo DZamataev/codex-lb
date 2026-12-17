@@ -3893,6 +3893,9 @@ class DurableBridgeRepository:
             # scope column still understands the timestamp.
             .values(continuity_abandoned_at=now_naive, continuity_abandonment_scope=None)
             .returning(HttpBridgeSessionRecord.id)
+            # The expanding id list is evaluable in Python, where naive and aware timestamps do not compare;
+            # fetch, as the subquery form always fell back to.
+            .execution_options(synchronize_session="fetch")
         )
         expired_tombstone_filter = (
             HttpBridgeSessionRecord.continuity_abandoned_at.is_not(None),
