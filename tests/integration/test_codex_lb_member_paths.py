@@ -938,7 +938,7 @@ async def test_live_member_bridge_after_hold(async_client, app_instance, origins
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["bridge", "forced_http"])
-async def test_member_refusal_never_leaves_security_or_client_anchor_scope(
+async def test_member_refusal_never_leaves_client_anchor_scope(
     async_client, app_instance, origins, monkeypatch, transport
 ):
     """Negative routing on a member: a trusted-access denial and a client-supplied delta never fall back."""
@@ -964,42 +964,6 @@ async def test_member_refusal_never_leaves_security_or_client_anchor_scope(
     assert len(member.bodies if transport == "bridge" else member.requests) == 2, text  # the member refused it itself
     assert not chatgpt.requests, text
     assert "resp_chatgpt" not in text
-    # Trusted access: a ChatGPT seat flags the chat and the retry is restricted to authorized accounts. Neither the
-    # flagged seat nor an unauthorized one may take it; the client gets the original security error.
-    async with SessionLocal() as db:
-        await db.execute(update(Account).where(Account.id == MEMBER_ID).values(security_work_authorized=True))
-        await db.execute(update(Account).where(Account.id == CHATGPT_ID).values(routing_policy="burn_first"))
-        await db.execute(update(Account).where(Account.id == MEMBER_ID).values(routing_policy="preserve"))
-        unauthorized = (await db.get(Account, CHATGPT_ID)).__dict__
-        db.add(
-            Account(
-                **{k: unauthorized[k] for k in ("plan_type", "access_token_encrypted", "refresh_token_encrypted")},
-                id="chatgpt-paths-unauthorized",
-                chatgpt_account_id="ws-chatgpt-unauthorized",
-                email="unauthorized@example.com",
-                id_token_encrypted=unauthorized["id_token_encrypted"],
-                routing_policy="preserve",
-                last_refresh=utcnow(),
-                status=AccountStatus.ACTIVE,
-            )
-        )
-        await db.commit()
-    get_account_selection_cache().invalidate()
-    await get_routing_availability_cache().refresh_from_db()
-    chatgpt.next_modes = ["security"]
-    member.mode = "frame_429"
-    member_sends = len(member.requests)
-    headers = {**_CODEX_HEADERS, "session_id": "session-security", "thread-id": "thread-security"}
-    payload["input"] = [{"role": "user", "content": "flagged"}]
-    try:
-        text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)).text
-    except core_proxy_module.ProxyResponseError as exc:
-        text = json.dumps(exc.payload)
-    await _drain(app_instance)
-    assert "security_work_authorization_required" in text and "chatgpt.com/cyber" in text, text
-    assert len(chatgpt.requests) == 1, text  # only the flagging attempt; the unauthorized seat got nothing
-    assert "resp_chatgpt" not in text
-    assert len(member.requests) <= member_sends + 1
 
 
 @pytest.mark.asyncio
@@ -1214,3 +1178,118 @@ async def test_reused_soft_member_lane_hold_before_send_reselects_on_its_own_lan
     rows, aliases = await soft_rows()
     assert (before[0][0][0], MEMBER_ID) in rows  # the prior soft row keeps its owner
     assert [a for a in aliases if a[0] == before[0][0][0]] == before[1]  # and its aliases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["bridge", "forced_http"])
+async def test_authorized_member_refusal_stays_inside_trusted_access(
+    async_client, app_instance, origins, monkeypatch, transport
+):
+    """A ChatGPT seat flags the chat; the retry restricted to security-work-authorized accounts reaches an
+    independent, unheld authorized member, which refuses.
+
+    The bridge's member failover stays inside the restriction: the unauthorized seat gets nothing and the client
+    sees the member's refusal. Forced HTTP keeps the documented security-work path (unchanged from f91059b97):
+    with the authorized pool exhausted it warns ``no_security_work_authorized_accounts`` and continues ordinary
+    failover, so the unauthorized seat gets the one remaining attempt.
+    """
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    policy = "always_websocket" if transport == "bridge" else "always_http"
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", policy)
+    async with SessionLocal() as db:
+        await db.execute(
+            update(Account)
+            .where(Account.id == MEMBER_ID)
+            .values(security_work_authorized=True, routing_policy="preserve")
+        )
+        await db.execute(update(Account).where(Account.id == CHATGPT_ID).values(routing_policy="burn_first"))
+        flagger = await db.get(Account, CHATGPT_ID)
+        assert flagger is not None
+        db.add(
+            Account(
+                id="chatgpt-paths-unauthorized",
+                chatgpt_account_id="ws-chatgpt-unauthorized",
+                email="unauthorized@example.com",
+                plan_type=flagger.plan_type,
+                access_token_encrypted=flagger.access_token_encrypted,
+                refresh_token_encrypted=flagger.refresh_token_encrypted,
+                id_token_encrypted=flagger.id_token_encrypted,
+                routing_policy="preserve",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await db.commit()
+    get_account_selection_cache().invalidate()
+    await get_routing_availability_cache().refresh_from_db()
+    assert (await _member_row()).member_hold_reason is None  # independent and unheld
+    chatgpt.next_modes = ["security"]
+    member.mode = "frame_429"
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "flagged"}], "stream": True}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert len(member.requests) == 1, text  # the restricted retry reached the authorized member exactly once
+    assert "security_work_authorization_required" in text, text
+    assert "resp_chatgpt" not in text
+    if transport == "bridge":
+        assert len(chatgpt.requests) == 1, text  # only the flagging attempt: no unauthorized fallback
+        assert "member_key_limit" in text, text
+    else:
+        assert "no_security_work_authorized_accounts" in text, text
+        assert len(chatgpt.requests) == 2, text  # flagging seat, then the documented ordinary failover
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["conversation", "recent_ws_failure", "model_change"])
+async def test_member_refusal_respects_owner_pins(async_client, app_instance, origins, monkeypatch, pin):
+    """A member refusal never moves a turn a pin keeps on its owner: a client ``conversation``, a delta that falls
+    back to HTTP while the websocket transport is marked failed, or a delta that changes model."""
+    import app.modules.proxy._service.http_bridge.streaming as bridge_streaming
+    import app.modules.proxy._service.streaming.retry as streaming_retry
+
+    other_model = "gpt-5.4-mini"
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    models = [
+        _parse_upstream_model({"slug": slug, "available_in_plans": ["plus", "pro"]}) for slug in (MODEL, other_model)
+    ]
+    await get_model_registry().update({"plus": models, "pro": models})
+    store_member_catalog(MEMBER_ID, {MODEL, other_model})
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    payload: dict[str, Any] = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "a"}]}
+    payload["stream"] = True
+    # The conversation case uses a soft lane: its fresh request is otherwise movable, so only the pin holds it.
+    headers = {"originator": "codex_cli_rs"} if pin == "conversation" else dict(_CODEX_HEADERS)
+    if pin == "conversation":
+        payload["prompt_cache_key"] = "soft-conversation"
+    first = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
+    assert "resp_member_1" in first.text, first.text
+    if pin == "conversation":
+        # Turn 1 made the member the lane's sticky owner, so the conversation has one unambiguous owner.
+        payload = {**payload, "conversation": "conv_member_pin", "input": [{"role": "user", "content": "b"}]}
+    else:
+        payload = {**payload, "previous_response_id": "resp_member_1", "input": [{"role": "user", "content": "b"}]}
+    if pin == "model_change":
+        payload["model"] = other_model
+    elif pin == "recent_ws_failure":
+        monkeypatch.setattr(bridge_streaming, "upstream_websocket_transport_recently_failed", lambda: True)
+        monkeypatch.setattr(streaming_retry, "upstream_websocket_transport_recently_failed", lambda: True)
+    member.mode = "frame_429"
+    sends = len(member.requests)
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert not chatgpt.requests, text  # the pinned turn never moves
+    assert "resp_chatgpt" not in text
+    assert len(member.requests) + len(member.bodies) > sends, text  # the member itself was asked (and refused)
