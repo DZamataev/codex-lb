@@ -68,6 +68,28 @@ rejection hold. See the [member hold and card contract](../openspec/changes/fix-
 **Awaiting check** means the hold time has passed and the member waits for its next usage check. A held member is
 never selected, and **Test account** on it answers `member_on_hold`.
 
+## When a member refuses a request
+
+If a member refuses a new conversation turn before sending any output, codex-lb resends that same
+request once to another eligible account. This covers an API key limit, a rejected key (401/403),
+no available accounts upstream, a model the member no longer serves, or a refused redirect. It also
+covers a new hold that blocks the send before anything leaves codex-lb. The retry keeps the
+request's identity. The API key reservation settles once, and any hold for the member is written only
+after that. On forced HTTP, refusals use the existing per-request attempt limit.
+
+Nothing is resent when the outcome is unclear: a connection that closes without events, a timeout,
+an unknown error, or a refusal that already carries output. A member's overload or plain rate-limit
+answer keeps the handling it gets on every account. Later turns and new sessions skip the member
+while its hold is active.
+
+A follow-up that names a member's earlier response (`previous_response_id`) is never moved to
+another account, and neither is a turn pinned by a conversation, a file or a recent WebSocket
+failure. A full resend of a held member's conversation without that reference goes to another
+account. Each such decision is logged once as an `http_bridge_event` (`owner_retire_skipped` or
+`owner_retired_on_request` with its reason). A member's HTTP bridge session is reused for the next
+turn only while the member's model list still includes the model. See the
+[routing contract](../openspec/changes/fix-member-failover/specs/account-routing/spec.md).
+
 ## Auto-preserve on errors
 
 Members start with **Auto-preserve on errors** switched on (ChatGPT accounts can opt in from the same
