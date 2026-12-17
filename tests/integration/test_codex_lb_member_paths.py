@@ -1246,10 +1246,16 @@ async def test_authorized_member_refusal_stays_inside_trusted_access(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pin", ["conversation", "recent_ws_failure", "model_change"])
+@pytest.mark.parametrize("pin", ["conversation", "conversation_cold", "recent_ws_failure", "model_change"])
 async def test_member_refusal_respects_owner_pins(async_client, app_instance, origins, monkeypatch, pin):
-    """A member refusal never moves a turn a pin keeps on its owner: a client ``conversation``, a delta that falls
-    back to HTTP while the websocket transport is marked failed, or a delta that changes model."""
+    """A member refusal never moves a turn a pin keeps on its owner.
+
+    ``conversation``: a fresh turn bound to a client ``conversation`` on the thread the member served, which is
+    what makes the member its one owner; the member receives it and refuses. ``conversation_cold``: the same on a
+    new thread has no provable owner and is refused before dispatch. The other cases are follow-up deltas, one
+    routed over HTTP while the websocket transport is marked failed, one that changes model; the member receives
+    each and refuses it.
+    """
     import app.modules.proxy._service.http_bridge.streaming as bridge_streaming
     import app.modules.proxy._service.streaming.retry as streaming_retry
 
@@ -1267,14 +1273,14 @@ async def test_member_refusal_respects_owner_pins(async_client, app_instance, or
     monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
     payload: dict[str, Any] = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "a"}]}
     payload["stream"] = True
-    # The conversation case uses a soft lane: its fresh request is otherwise movable, so only the pin holds it.
-    headers = {"originator": "codex_cli_rs"} if pin == "conversation" else dict(_CODEX_HEADERS)
-    if pin == "conversation":
-        payload["prompt_cache_key"] = "soft-conversation"
+    headers = dict(_CODEX_HEADERS)
     first = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
     assert "resp_member_1" in first.text, first.text
-    if pin == "conversation":
-        # Turn 1 made the member the lane's sticky owner, so the conversation has one unambiguous owner.
+    if pin.startswith("conversation"):
+        # A conversation needs one provable owner: on the thread turn 1 served, the member; on a new thread
+        # (``conversation_cold``) nobody, so it is refused before any dispatch.
+        if pin == "conversation_cold":
+            headers.update({"session_id": "session-conversation", "thread-id": "thread-conversation"})
         payload = {**payload, "conversation": "conv_member_pin", "input": [{"role": "user", "content": "b"}]}
     else:
         payload = {**payload, "previous_response_id": "resp_member_1", "input": [{"role": "user", "content": "b"}]}
@@ -1284,12 +1290,16 @@ async def test_member_refusal_respects_owner_pins(async_client, app_instance, or
         monkeypatch.setattr(bridge_streaming, "upstream_websocket_transport_recently_failed", lambda: True)
         monkeypatch.setattr(streaming_retry, "upstream_websocket_transport_recently_failed", lambda: True)
     member.mode = "frame_429"
-    sends = len(member.requests)
+    before = len(member.requests) + len(member.bodies)
     try:
         text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)).text
     except core_proxy_module.ProxyResponseError as exc:
         text = json.dumps(exc.payload)
     await _drain(app_instance)
+    if pin == "conversation_cold":
+        assert "conversation_owner_unavailable" in text, text
+        assert len(member.requests) + len(member.bodies) == before, text  # refused before any dispatch
+    else:
+        assert len(member.requests) + len(member.bodies) > before, text  # this turn reached the member, which refused
     assert not chatgpt.requests, text  # the pinned turn never moves
     assert "resp_chatgpt" not in text
-    assert len(member.requests) + len(member.bodies) > sends, text  # the member itself was asked (and refused)
