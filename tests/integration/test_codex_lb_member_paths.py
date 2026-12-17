@@ -1003,3 +1003,63 @@ async def test_member_bridge_session_serves_client_delta_on_its_lane(async_clien
     assert len(member.requests) == 1  # the same live lane, no new socket
     assert [body.get("previous_response_id") for body in member.bodies] == [None, "resp_member_1"]
     assert not chatgpt.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["competing_operation", "persisted_continuity"])
+async def test_member_refusal_never_moves_a_row_another_turn_owns(
+    async_client, app_instance, origins, monkeypatch, pin
+):
+    """An ordinary first turn (no ledger entry) refused by the member may not move a row someone else now owns.
+
+    The pin lands right before the real rebind: a competing submitted operation (the race), or continuity a
+    previous process persisted that this one never saw (the restart case).
+    """
+    from app.db.models import HttpBridgeOperationRecord, HttpBridgeSessionRecord
+    from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
+
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    member.mode = "frame_429"
+    real = DurableBridgeSessionCoordinator.rebind_session_account
+    rebinds: list[str | None] = []
+
+    async def pin_then_rebind(self, **kwargs):
+        rebinds.append(kwargs.get("rejected_operation_id"))
+        async with SessionLocal() as db:
+            if pin == "competing_operation":
+                db.add(
+                    HttpBridgeOperationRecord(
+                        operation_id="op_other",
+                        session_id=kwargs["session_id"],
+                        request_fingerprint="other",
+                        account_id=MEMBER_ID,
+                        state="submitted",
+                    )
+                )
+            else:
+                await db.execute(update(HttpBridgeSessionRecord).values(latest_response_id="resp_restart"))
+            await db.commit()
+        return await real(self, **kwargs)
+
+    monkeypatch.setattr(DurableBridgeSessionCoordinator, "rebind_session_account", pin_then_rebind)
+    payload = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}], "stream": True}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=_CODEX_HEADERS, json=payload)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert rebinds == [None]  # an ordinary first turn registers no operation
+    # The refused move fails closed (surfaced as the bridge's declined-retry terminal); nothing is re-sent.
+    assert "resp_chatgpt" not in text, text
+    assert len(member.bodies) == 1 and not chatgpt.bodies, text
+    async with SessionLocal() as db:
+        row = (await db.scalars(select(HttpBridgeSessionRecord))).one()
+        operations = (await db.scalars(select(HttpBridgeOperationRecord))).all()
+    assert row.account_id == MEMBER_ID
+    assert all(operation.account_id == MEMBER_ID for operation in operations)
+    if pin == "persisted_continuity":
+        assert row.latest_response_id == "resp_restart"  # not wiped

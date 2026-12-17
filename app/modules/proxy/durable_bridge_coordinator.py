@@ -493,6 +493,7 @@ class DurableBridgeSessionCoordinator:
         clear_continuity: bool = False,
         expected_latest_response_id: object = REBIND_ANCHOR_UNFENCED,
         expected_latest_turn_state: object = REBIND_ANCHOR_UNFENCED,
+        refused_member_id: str | None = None,
         rejected_operation_id: str | None = None,
     ) -> bool:
         del api_key_id
@@ -505,6 +506,7 @@ class DurableBridgeSessionCoordinator:
                 clear_continuity=clear_continuity,
                 expected_latest_response_id=expected_latest_response_id,
                 expected_latest_turn_state=expected_latest_turn_state,
+                refused_member_id=refused_member_id,
                 rejected_operation_id=rejected_operation_id,
             )
 

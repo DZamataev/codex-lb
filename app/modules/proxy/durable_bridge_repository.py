@@ -1425,6 +1425,7 @@ class DurableBridgeRepository:
         clear_continuity: bool = False,
         expected_latest_response_id: object = REBIND_ANCHOR_UNFENCED,
         expected_latest_turn_state: object = REBIND_ANCHOR_UNFENCED,
+        refused_member_id: str | None = None,
         rejected_operation_id: str | None = None,
     ) -> bool:
         """Persist a replacement account only while this worker owns the lease.
@@ -1436,9 +1437,12 @@ class DurableBridgeRepository:
         observes a failed clear instead of deleting continuity its episode
         never proved dead.
 
-        ``rejected_operation_id`` moves that operation with the row, only while
-        no turn has used the row; ``expected_latest_turn_state`` then names the
-        refused request's own synthesized turn state.
+        ``refused_member_id`` makes this the move after that member refused the
+        request: the row must still belong to the member and no turn may have
+        used it, whether or not the request registered an operation.
+        ``rejected_operation_id`` names the request's own operation, which moves
+        with the row; ``expected_latest_turn_state`` names the request's own
+        synthesized turn state.
         """
 
         async with sqlite_writer_section():
@@ -1448,13 +1452,10 @@ class DurableBridgeRepository:
                 HttpBridgeSessionRecord.owner_instance_id == instance_id,
                 HttpBridgeSessionRecord.owner_epoch == owner_epoch,
             ]
-            if rejected_operation_id is not None:
-                # Only a row the refused operation alone ever used may follow it; anything else stays put.
+            if refused_member_id is not None:
+                # Only the member's row that no turn but the refused request used may move; anything else stays put.
                 conditions += [
-                    HttpBridgeSessionRecord.account_id
-                    == select(HttpBridgeOperationRecord.account_id)
-                    .where(HttpBridgeOperationRecord.operation_id == rejected_operation_id)
-                    .scalar_subquery(),
+                    HttpBridgeSessionRecord.account_id == refused_member_id,
                     *_unused_claim_conditions(
                         session_id,
                         operation_id=rejected_operation_id,
@@ -1477,19 +1478,24 @@ class DurableBridgeRepository:
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_response_id == expected_latest_response_id)
                 # A refused operation's own turn state may be stored or not yet (``_unused_claim_conditions``).
-                if expected_latest_turn_state is not REBIND_ANCHOR_UNFENCED and rejected_operation_id is None:
+                if expected_latest_turn_state is not REBIND_ANCHOR_UNFENCED and refused_member_id is None:
                     if expected_latest_turn_state is None:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state.is_(None))
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state == expected_latest_turn_state)
             result = await self._session.execute(update(HttpBridgeSessionRecord).where(*conditions).values(**values))
-            if rejected_operation_id is not None and bool(getattr(result, "rowcount", 0)):
+            if (
+                refused_member_id is not None
+                and rejected_operation_id is not None
+                and bool(getattr(result, "rowcount", 0))
+            ):
                 # The member refused this operation before any output: it moves with the session, same identity.
                 moved = await self._session.execute(
                     update(HttpBridgeOperationRecord)
                     .where(
                         HttpBridgeOperationRecord.operation_id == rejected_operation_id,
                         HttpBridgeOperationRecord.session_id == session_id,
+                        HttpBridgeOperationRecord.account_id == refused_member_id,
                         HttpBridgeOperationRecord.state == "submitted",
                         HttpBridgeOperationRecord.response_id.is_(None),
                         HttpBridgeOperationRecord.event_bytes == 0,

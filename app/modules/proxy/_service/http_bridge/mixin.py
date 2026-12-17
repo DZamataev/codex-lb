@@ -2386,6 +2386,7 @@ class _HTTPBridgeMixin(
                     owner_rebind_affinity=owner_rebind_affinity,
                 )
             own_turn_state = _own_synthesized_turn_state(session)
+            await _persist_http_bridge_replacement_account(self, session, account.id, request_state, own_turn_state)
             if owner_rebind_affinity is not None or account.id != session.account.id:
                 await self._unregister_http_bridge_turn_states(session)
                 await self._unregister_http_bridge_previous_response_ids(session)
@@ -2401,7 +2402,6 @@ class _HTTPBridgeMixin(
                 session.headers = {
                     key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
                 }
-            await _persist_http_bridge_replacement_account(self, session, account.id, request_state, own_turn_state)
             try:
                 await old_upstream.close()
             except Exception:
