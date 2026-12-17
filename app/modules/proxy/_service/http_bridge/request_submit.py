@@ -56,6 +56,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_for, scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import openai_error
+from app.core.openai.member_catalog import member_catalog_allows
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
     ResponsesRequest,
@@ -1092,7 +1093,11 @@ def _refuse_member_send_if_ineligible_or_held(session: Any, request_state: _WebS
     account = getattr(session, "account", None)
     if account is None or not is_member_account(account):
         return
-    if request_state.codex_lb_members_allowed and not is_account_routing_unavailable(account.id):
+    # The member's catalog can drop the model between reuse and send, like a hold can land.
+    catalogued = not request_state.model or member_catalog_allows(
+        account.id, request_state.model, generation=account.upstream_key_generation
+    )
+    if request_state.codex_lb_members_allowed and catalogued and not is_account_routing_unavailable(account.id):
         return
     raise MemberSendRefused(
         503,

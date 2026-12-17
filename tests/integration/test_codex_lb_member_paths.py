@@ -723,6 +723,7 @@ async def test_codex_hard_session_member_rejection(
         "queued",
         "session_header",
         "soft_queued",
+        "catalog_queued",
         "model",
         "overloaded",
         "rate_limited",
@@ -747,14 +748,17 @@ async def test_member_bridge_dispatch_boundary(async_client, app_instance, origi
         headers.pop("thread-id")
     if mode == "soft_queued":
         headers = {"originator": "codex_cli_rs"}
-    queued = mode in {"queued", "session_header", "soft_queued"}
+    queued = mode in {"queued", "session_header", "soft_queued", "catalog_queued"}
     if queued:
         original = request_submit._refuse_member_send_if_ineligible_or_held
 
         def place_hold(session, state):
             if session.account.id == MEMBER_ID:
                 assert state in session.pending_requests
-                get_routing_availability_cache().note_member_hold(MEMBER_ID, "auth", 2**31)
+                if mode == "catalog_queued":
+                    store_member_catalog(MEMBER_ID, {"another-model"})  # the slug leaves after reuse
+                else:
+                    get_routing_availability_cache().note_member_hold(MEMBER_ID, "auth", 2**31)
             original(session, state)
 
         monkeypatch.setattr(request_submit, "_refuse_member_send_if_ineligible_or_held", place_hold)
@@ -1063,3 +1067,55 @@ async def test_member_refusal_never_moves_a_row_another_turn_owns(
     assert all(operation.account_id == MEMBER_ID for operation in operations)
     if pin == "persisted_continuity":
         assert row.latest_response_id == "resp_restart"  # not wiped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["pinned_withdrawn", "pinned_expired", "soft_withdrawn"])
+async def test_member_catalog_change_between_turns_stops_reuse(
+    async_client, app_instance, origins, monkeypatch, variant
+):
+    """A live member lane is reused only while the member's own current catalog lists the model.
+
+    A pinned client delta fails closed; an independently movable fresh request reselects. Neither retires the row.
+    """
+    from app.db.models import HttpBridgeSessionRecord
+
+    soft = variant.startswith("soft")
+    headers = {"originator": "codex_cli_rs"} if soft else dict(_CODEX_HEADERS)
+    member, chatgpt, member_origin = origins
+    await _seed(member_origin, with_chatgpt=True)
+    member.keep_open = True
+    monkeypatch.setattr(get_settings(), "http_responses_session_bridge_enabled", True)
+    settings = await proxy_module.get_settings_cache().get()
+    monkeypatch.setattr(settings, "http_downstream_transport_policy", "always_websocket")
+    payload: dict[str, Any] = {"model": MODEL, "instructions": "hi", "input": [{"role": "user", "content": "first"}]}
+    payload["stream"] = True
+    if soft:
+        payload["prompt_cache_key"] = "soft-catalog"
+    first = await async_client.post("/backend-api/codex/responses", headers=headers, json=payload)
+    assert "resp_member_1" in first.text, first.text
+    if variant == "pinned_expired":
+        store_member_catalog(MEMBER_ID, {MODEL}, fetched_at=0)  # the last good catalog is long expired
+    else:
+        store_member_catalog(MEMBER_ID, {"another-model"})
+    if soft:
+        nxt = {**payload, "input": [{"role": "user", "content": "unrelated"}]}
+    else:
+        nxt = {**payload, "previous_response_id": "resp_member_1", "input": [{"role": "user", "content": "second"}]}
+    try:
+        text = (await async_client.post("/backend-api/codex/responses", headers=headers, json=nxt)).text
+    except core_proxy_module.ProxyResponseError as exc:
+        text = json.dumps(exc.payload)
+    await _drain(app_instance)
+    assert len(member.bodies) == 1, text  # the member's lane takes nothing more
+    if soft:
+        assert "resp_chatgpt" in text, text
+        assert len(chatgpt.bodies) == 1
+    else:
+        assert not chatgpt.requests, text  # a pinned delta never moves
+        assert "resp_chatgpt" not in text
+    async with SessionLocal() as db:
+        rows = (await db.scalars(select(HttpBridgeSessionRecord))).all()
+    member_rows = [row for row in rows if row.account_id == MEMBER_ID]
+    assert member_rows, "a local catalog miss keeps the member's row"
+    assert all(r.continuity_abandoned_at is None and r.continuity_abandonment_scope is None for r in member_rows)

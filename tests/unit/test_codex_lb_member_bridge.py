@@ -61,15 +61,31 @@ def _request_state(*, allowed: bool, reservation: object | None = None) -> _WebS
     )
 
 
+@pytest.fixture
+def member_catalog():
+    """The member's current catalog (generation 1, like ``_member``); it lists ``gpt-5.4`` unless replaced."""
+    from app.core.openai.member_catalog import clear_member_catalogs, store_member_catalog
+
+    def store(slugs: set[str]) -> None:
+        store_member_catalog(_MEMBER_ID, slugs, generation=1)
+
+    store({"gpt-5.4"})
+    yield store
+    clear_member_catalogs()
+
+
 def _session() -> Any:
     return SimpleNamespace(account=_member(), upstream=_Upstream(), upstream_reader_wakeup=asyncio.Event())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["held_while_queued", "ineligible"])
-async def test_member_turn_is_refused_at_the_send_boundary_before_dispatch(reason) -> None:
+@pytest.mark.parametrize("reason", ["held_while_queued", "ineligible", "uncatalogued"])
+async def test_member_turn_is_refused_at_the_send_boundary_before_dispatch(reason, member_catalog) -> None:
     session = _session()
     request_state = _request_state(allowed=reason != "ineligible")
+    if reason == "uncatalogued":
+        # The turn passed reuse; the member's own catalog dropped the model before send.
+        member_catalog({"another-model"})
     if reason == "held_while_queued":
         # The turn already passed session reuse; the hold lands while it waits for admission.
         get_routing_availability_cache().note_member_hold(_MEMBER_ID, "auth", 2**31)
@@ -90,7 +106,7 @@ async def test_member_turn_is_refused_at_the_send_boundary_before_dispatch(reaso
 
 
 @pytest.mark.asyncio
-async def test_eligible_member_turn_crosses_the_send_boundary() -> None:
+async def test_eligible_member_turn_crosses_the_send_boundary(member_catalog) -> None:
     session = _session()
     request_state = _request_state(allowed=True)
 
@@ -239,19 +255,28 @@ async def test_precreated_member_failure_with_new_response_id_keeps_its_raw_code
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "plan", "reusable"), [(ACCOUNT_KIND_CODEX_LB, "codex_lb", True), (None, "free", False)]
+    ("kind", "plan", "catalog", "reusable"),
+    [
+        (ACCOUNT_KIND_CODEX_LB, "codex_lb", {"gpt-member-reuse"}, True),
+        (ACCOUNT_KIND_CODEX_LB, "codex_lb", {"another-model"}, False),
+        (None, "free", None, False),
+    ],
 )
-async def test_bridge_session_plan_check_skips_only_members(kind, plan, reusable):
-    """A member has no ChatGPT plan to match; a ChatGPT account outside the model's plans stays unreusable."""
+async def test_bridge_session_plan_check_skips_only_members(kind, plan, catalog, reusable):
+    """A member is judged by its own current catalog, not a ChatGPT plan; a ChatGPT account outside the model's
+    plans stays unreusable."""
     from app.core.clients.model_fetcher import _parse_upstream_model
+    from app.core.openai.member_catalog import clear_member_catalogs, store_member_catalog
     from app.core.openai.model_registry import get_model_registry
     from app.modules.proxy._service.support import _http_bridge_session_supports_service_tier
 
     models = [_parse_upstream_model({"slug": "gpt-member-reuse", "available_in_plans": ["plus", "pro"]})]
     await get_model_registry().update({"plus": models, "pro": models})
-    session = SimpleNamespace(
-        account=SimpleNamespace(id="acc-reuse", kind=kind, plan_type=plan), catalog_omission_quota_admission=None
-    )
+    clear_member_catalogs()
+    if catalog is not None:
+        store_member_catalog("acc-reuse", catalog, generation=3)
+    account = SimpleNamespace(id="acc-reuse", kind=kind, plan_type=plan, upstream_key_generation=3)
+    session = SimpleNamespace(account=account, catalog_omission_quota_admission=None)
     for tier in (None, "auto"):
         assert (
             _http_bridge_session_supports_service_tier(
