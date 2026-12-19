@@ -2724,6 +2724,7 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     primary_rows = usage_core.expire_elapsed_window_rows(primary_rows, now_epoch=now_epoch)
     secondary_rows = usage_core.expire_elapsed_window_rows(secondary_rows, now_epoch=now_epoch)
     monthly_rows = usage_core.expire_elapsed_window_rows(monthly_rows, now_epoch=now_epoch)
+    primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(primary_rows, secondary_rows, now_epoch=now_epoch)
 
     account_ids = (
         {row.account_id for row in primary_rows}

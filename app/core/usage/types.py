@@ -11,6 +11,8 @@ class UsageWindowRow:
     reset_at: int | None = None
     window_minutes: int | None = None
     recorded_at: datetime | None = None
+    # Whether this sample's credit fields lift an exhausted weekly window; None when it carries none.
+    credit_override: bool | None = None
 
 
 @dataclass(frozen=True)

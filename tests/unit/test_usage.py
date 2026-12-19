@@ -7,6 +7,7 @@ import pytest
 from app.core.usage import (
     SIBLING_FETCH_MARGIN_SECONDS,
     _should_prefer_primary_row,
+    apply_weekly_exhaustion_to_primary_rows,
     capacity_for_plan,
     normalize_rate_limit_windows,
     normalize_usage_window,
@@ -547,3 +548,57 @@ def test_normalize_rate_limit_windows_preserves_real_or_unknown_secondary(second
     assert result.primary is primary
     assert result.secondary is secondary
     assert result.monthly is None
+
+
+def test_weekly_exhaustion_blocks_5h_only_while_weekly_is_live_and_uncredited():
+    now_epoch = 1_800_000_000
+    recorded = utcnow()
+    weekly_reset = now_epoch + 86400
+    primary = [
+        UsageWindowRow(account_id=account_id, used_percent=10.0, reset_at=now_epoch + 3600, window_minutes=300)
+        for account_id in ("full", "elapsed", "credited", "newer-no-credit", "partial", "no-weekly")
+    ]
+    secondary = [
+        UsageWindowRow(account_id="full", used_percent=100.0, reset_at=weekly_reset, window_minutes=10080),
+        UsageWindowRow(account_id="elapsed", used_percent=100.0, reset_at=now_epoch - 1, window_minutes=10080),
+        UsageWindowRow(
+            account_id="credited",
+            used_percent=100.0,
+            reset_at=weekly_reset,
+            window_minutes=10080,
+            recorded_at=recorded,
+            credit_override=True,
+        ),
+        UsageWindowRow(
+            account_id="newer-no-credit",
+            used_percent=100.0,
+            reset_at=weekly_reset,
+            window_minutes=10080,
+            recorded_at=recorded,
+            credit_override=False,
+        ),
+        UsageWindowRow(account_id="partial", used_percent=99.0, reset_at=weekly_reset, window_minutes=10080),
+    ]
+    # An older 5h sample's credits lose to the newer weekly sample, as in `extract_credit_status`.
+    primary[3] = UsageWindowRow(
+        account_id="newer-no-credit",
+        used_percent=10.0,
+        reset_at=now_epoch + 3600,
+        window_minutes=300,
+        recorded_at=recorded - timedelta(minutes=5),
+        credit_override=True,
+    )
+
+    effective = {
+        row.account_id: (row.used_percent, row.reset_at)
+        for row in apply_weekly_exhaustion_to_primary_rows(primary, secondary, now_epoch=now_epoch)
+    }
+
+    assert effective == {
+        "full": (100.0, weekly_reset),
+        "elapsed": (10.0, now_epoch + 3600),
+        "credited": (10.0, now_epoch + 3600),
+        "newer-no-credit": (100.0, weekly_reset),
+        "partial": (10.0, now_epoch + 3600),
+        "no-weekly": (10.0, now_epoch + 3600),
+    }

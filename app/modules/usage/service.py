@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from app.core import usage as usage_core
 from app.core.usage.types import UsageWindowRow
-from app.core.utils.time import utcnow
+from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account
 from app.modules.accounts.codex_lb_member import pool_quota_accounts
 from app.modules.accounts.repository import AccountsRepository
@@ -46,6 +46,9 @@ class UsageService:
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
             primary_rows_raw,
             secondary_rows_raw,
+        )
+        primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(
+            primary_rows, secondary_rows, now_epoch=naive_utc_to_epoch(utcnow())
         )
 
         secondary_minutes = usage_core.resolve_window_minutes("secondary", secondary_rows)
@@ -94,6 +97,9 @@ class UsageService:
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
             primary_rows_raw,
             secondary_rows_raw,
+        )
+        primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(
+            primary_rows, secondary_rows, now_epoch=naive_utc_to_epoch(utcnow())
         )
         usage_rows = primary_rows if window_key == "primary" else secondary_rows
         window_minutes = usage_core.resolve_window_minutes(window_key, usage_rows)

@@ -7,7 +7,7 @@ from app.core import usage as usage_core
 from app.core.crypto import TokenEncryptor
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.usage.types import UsageWindowRow
-from app.core.utils.time import to_utc_naive, utcnow
+from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import UsageHistory
 from app.modules.accounts.codex_lb_member import is_codex_lb, pool_quota_accounts
 from app.modules.accounts.codex_lb_usage import without_unknown_member_windows
@@ -139,6 +139,9 @@ class DashboardService:
         primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
             primary_rows_raw,
             secondary_rows_raw,
+        )
+        primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(
+            primary_rows, secondary_rows, now_epoch=naive_utc_to_epoch(now)
         )
 
         bucket_since = now - timedelta(minutes=overview_timeframe.window_minutes)

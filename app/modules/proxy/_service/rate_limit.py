@@ -145,6 +145,9 @@ class _RateLimitMixin:
             primary_rows = usage_core.expire_elapsed_window_rows(primary_rows, now_epoch=now_epoch)
             secondary_rows = usage_core.expire_elapsed_window_rows(secondary_rows, now_epoch=now_epoch)
             monthly_rows = usage_core.expire_elapsed_window_rows(monthly_rows, now_epoch=now_epoch)
+            primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(
+                primary_rows, secondary_rows, now_epoch=now_epoch
+            )
 
             primary_summary = _summarize_window(primary_rows, account_map, "primary")
             if primary_summary is not None:
@@ -190,6 +193,9 @@ class _RateLimitMixin:
             primary_rows = usage_core.expire_elapsed_window_rows(primary_rows, now_epoch=now_epoch)
             secondary_rows = usage_core.expire_elapsed_window_rows(secondary_rows, now_epoch=now_epoch)
             monthly_rows = usage_core.expire_elapsed_window_rows(monthly_rows, now_epoch=now_epoch)
+            primary_rows = usage_core.apply_weekly_exhaustion_to_primary_rows(
+                primary_rows, secondary_rows, now_epoch=now_epoch
+            )
 
             primary_summary = _summarize_window(primary_rows, account_map, "primary")
             secondary_summary = _summarize_window(secondary_rows, account_map, "secondary")

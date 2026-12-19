@@ -7,7 +7,7 @@ from app.core.auth import DEFAULT_EMAIL, DEFAULT_PLAN, extract_id_token_claims, 
 from app.core.crypto import TokenEncryptor
 from app.core.openai.member_catalog import member_catalog
 from app.core.plan_types import coerce_account_plan_type
-from app.core.usage.quota import apply_usage_quota
+from app.core.usage.quota import apply_usage_quota, has_credit_override
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.usage.types import UsageTrendBucket, UsageWindowRow
 from app.core.utils.masking import mask_email
@@ -314,6 +314,26 @@ def _account_to_summary(
         remaining_credits_primary = None
         reset_at_primary = None
         window_minutes_primary = None
+    # An exhausted weekly window leaves no usable 5h capacity, as in the pooled figures.
+    if (
+        not is_member
+        and effective_primary_usage is not None
+        and effective_secondary_usage is not None
+        and usage_core.weekly_window_exhausted(
+            secondary_used_percent,
+            effective_secondary_usage.reset_at,
+            credit_override=has_credit_override(
+                credits_has=credits_has,
+                credits_unlimited=credits_unlimited,
+                credits_balance=credits_balance,
+            ),
+            now_epoch=now_epoch,
+        )
+    ):
+        primary_remaining_percent = 0.0
+        remaining_credits_primary = 0.0 if capacity_primary is not None else None
+        reset_at_primary = reset_at_secondary
+        window_minutes_primary = effective_primary_usage.window_minutes
 
     return AccountSummary(
         account_id=account.id,

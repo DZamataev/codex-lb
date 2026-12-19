@@ -324,6 +324,51 @@ def expire_elapsed_window_rows(
     return expired
 
 
+def weekly_window_exhausted(
+    used_percent: float | None,
+    reset_at: int | None,
+    *,
+    credit_override: bool,
+    now_epoch: int,
+) -> bool:
+    # Same rule as `apply_usage_quota`: a full weekly window without usable credits blocks the account.
+    if used_percent is None or float(used_percent) < 100.0 or credit_override:
+        return False
+    return reset_at is None or reset_at > now_epoch
+
+
+def apply_weekly_exhaustion_to_primary_rows(
+    primary_rows: Iterable[UsageWindowRow],
+    secondary_rows: Iterable[UsageWindowRow],
+    *,
+    now_epoch: int,
+) -> list[UsageWindowRow]:
+    # An account whose weekly window is exhausted has no usable 5h capacity:
+    # its 5h window counts as fully used until the weekly window resets.
+    secondary_by_account = {row.account_id: row for row in secondary_rows}
+    effective: list[UsageWindowRow] = []
+    for row in primary_rows:
+        secondary_row = secondary_by_account.get(row.account_id)
+        if secondary_row is not None and weekly_window_exhausted(
+            secondary_row.used_percent,
+            secondary_row.reset_at,
+            credit_override=_latest_credit_override(row, secondary_row),
+            now_epoch=now_epoch,
+        ):
+            row = replace(row, used_percent=100.0, reset_at=secondary_row.reset_at)
+        effective.append(row)
+    return effective
+
+
+def _latest_credit_override(*rows: UsageWindowRow) -> bool:
+    # Mirrors `extract_credit_status`: the newest sample that carries credit data decides.
+    candidates = [row for row in rows if row.credit_override is not None]
+    if not candidates:
+        return False
+    latest = max(candidates, key=lambda row: _normalize_recorded_at(row.recorded_at) or datetime.min)
+    return bool(latest.credit_override)
+
+
 def normalize_weekly_only_rows(
     primary_rows: Iterable[UsageWindowRow],
     secondary_rows: Iterable[UsageWindowRow],

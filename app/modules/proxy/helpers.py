@@ -322,7 +322,8 @@ def _normalize_used_percent(
 
 def _percent_to_int(value: float) -> int:
     bounded = max(0.0, min(100.0, value))
-    return int(bounded)
+    # Truncate, but drop float noise first so a weighted 78.99999999999999 reads 79.
+    return math.floor(round(bounded, 6))
 
 
 def _rate_limit_details(

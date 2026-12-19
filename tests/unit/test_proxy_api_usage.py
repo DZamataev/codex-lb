@@ -114,3 +114,12 @@ async def test_build_account_pool_usage_returns_object_when_pool_has_no_capacity
     assert result is not None
     assert result.primary is None
     assert result.secondary is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(78.99999999999999, 79), (44.6, 44), (99.9999, 99), (-1.0, 0), (101.0, 100)]
+)
+def test_percent_to_int_truncates_without_float_noise(value: float, expected: int) -> None:
+    from app.modules.proxy.helpers import _percent_to_int
+
+    assert _percent_to_int(value) == expected

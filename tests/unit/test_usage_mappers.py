@@ -55,3 +55,18 @@ def test_returns_distinct_rows_per_entry() -> None:
     rows = [usage_history_to_window_row(e) for e in (a, b)]
     assert [r.account_id for r in rows] == ["acc-a", "acc-b"]
     assert [r.used_percent for r in rows] == [pytest.approx(10.0), pytest.approx(20.0)]
+
+
+@pytest.mark.parametrize(
+    ("credits", "expected"),
+    [
+        ((None, None, None), None),
+        ((True, False, 0.0), False),
+        ((True, False, 12.5), True),
+        ((None, True, None), True),
+    ],
+)
+def test_maps_credit_fields_to_a_credit_override(credits, expected) -> None:
+    entry = _entry()
+    entry.credits_has, entry.credits_unlimited, entry.credits_balance = credits
+    assert usage_history_to_window_row(entry).credit_override is expected

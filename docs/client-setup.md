@@ -255,7 +255,9 @@ path; without it the client calls `/api/codex/usage`, which expects a pooled
 `chatgpt-account-id`. `chatgpt_base_url` also overrides the ChatGPT login flow,
 so run `codex login` before setting it, and remove the key to roll back. The
 endpoint accepts any valid ChatGPT login — that login only proves the caller is
-a real Codex client; the numbers are always the pool's.
+a real Codex client; the numbers are always the pool's. An account whose weekly
+window is exhausted counts as fully used in the 5h window until its weekly reset,
+because it cannot serve requests even with 5h quota left.
 
 *Spec: [api-keys](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/api-keys/spec.md)*
 
