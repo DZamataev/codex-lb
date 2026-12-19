@@ -632,7 +632,8 @@ async def test_dashboard_overview_derives_quota_status_from_current_weekly_usage
     accounts = {item["accountId"]: item for item in payload["accounts"]}
     account = accounts["acc_weekly_full"]
     assert account["status"] == "quota_exceeded"
-    assert account["usage"]["primaryRemainingPercent"] == pytest.approx(95.0)
+    # The exhausted weekly window leaves no usable 5h capacity.
+    assert account["usage"]["primaryRemainingPercent"] == pytest.approx(0.0)
     assert account["usage"]["secondaryRemainingPercent"] == pytest.approx(0.0)
 
 
