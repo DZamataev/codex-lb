@@ -41,6 +41,8 @@ None.
   exhaustion.
 - `account-quota-presentation`: per-account and dashboard pooled 5h quota count
   weekly exhaustion.
+- `frontend-architecture`: an elapsed 5h sample under an exhausted weekly window
+  shows 0 % instead of absent.
 
 ## Impact
 

@@ -15,6 +15,8 @@ from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService
+from app.modules.proxy._service.rate_limit import _RateLimitMixin as RateLimitMixin
+from app.modules.proxy.rate_limit_cache import get_rate_limit_headers_cache
 from app.modules.usage.repository import UsageRepository
 from tests.integration.test_codex_lb_member_selection import _MEMBER_ID, _member, _seed
 from tests.snapshot_helpers import prepare_read_snapshot
@@ -196,3 +198,72 @@ async def test_proxy_never_routes_to_a_weekly_exhausted_account_with_5h_left(asy
             _ = [line async for line in response.aiter_lines() if line]
 
     assert seen_accounts == ["ws-acct-busy"] * 3
+
+
+@pytest.mark.asyncio
+async def test_turn_headers_and_codex_usage_count_weekly_exhausted_accounts(async_client, monkeypatch):
+    resets = await _seed_operator_case()
+    # A routable account with weekly room and no 5h sample serves the turn without entering the 5h pool.
+    await _seed(_account("acct-e", "plus"))
+    async with SessionLocal() as session:
+        await UsageRepository(session).add_entry(
+            "acct-e", 0.0, window="secondary", reset_at=int(time.time()) + 6 * _DAY, window_minutes=10080
+        )
+    await get_rate_limit_headers_cache().invalidate()
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_weekly_headers",'
+            '"object":"response","status":"completed","output":[]}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.1", "instructions": "", "input": [], "stream": True},
+    ) as response:
+        assert response.status_code == 200
+        _ = [line async for line in response.aiter_lines() if line]
+        assert response.headers["x-codex-primary-used-percent"] == "100.0"
+        assert response.headers["x-codex-primary-reset-at"] == str(resets["a_primary"])
+
+    async def stub_fetch_usage(**_: object) -> UsagePayload:
+        return UsagePayload.model_validate({"plan_type": "team"})
+
+    async def no_refresh(*_: object, **__: object) -> None:
+        return None
+
+    monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", stub_fetch_usage)
+    monkeypatch.setattr(RateLimitMixin, "_refresh_usage", no_refresh)
+
+    codex_usage = await async_client.get(
+        "/api/codex/usage",
+        headers={"Authorization": "Bearer weekly-codex-usage-token", "chatgpt-account-id": "ws-acct-a"},
+    )
+    assert codex_usage.status_code == 200
+    primary = codex_usage.json()["rate_limit"]["primary_window"]
+    assert primary["used_percent"] == 100
+    assert primary["reset_at"] == resets["a_primary"]
+
+
+@pytest.mark.asyncio
+async def test_account_card_with_elapsed_5h_sample_shows_no_5h_left_under_exhausted_weekly(async_client):
+    now = int(time.time())
+    weekly_reset = now + 2 * _DAY
+    await _seed(_account("acct-stale-5h", "plus"))
+    async with SessionLocal() as session:
+        usage = UsageRepository(session)
+        await usage.add_entry("acct-stale-5h", 40.0, window="primary", reset_at=now - 60, window_minutes=300)
+        await usage.add_entry("acct-stale-5h", 100.0, window="secondary", reset_at=weekly_reset, window_minutes=10080)
+
+    accounts = (await async_client.get("/api/accounts")).json()["accounts"]
+    card = next(account for account in accounts if account["accountId"] == "acct-stale-5h")
+
+    # The elapsed 5h sample would display as absent; the exhausted weekly window shows it as empty instead.
+    assert card["usage"]["primaryRemainingPercent"] == pytest.approx(0.0)
+    assert card["remainingCreditsPrimary"] == pytest.approx(0.0)
+    assert card["resetAtPrimary"] == card["resetAtSecondary"]
+    assert datetime.fromisoformat(card["resetAtSecondary"]).timestamp() == weekly_reset
+    assert card["windowMinutesPrimary"] == 300

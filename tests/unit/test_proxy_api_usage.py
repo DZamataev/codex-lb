@@ -123,3 +123,22 @@ def test_percent_to_int_truncates_without_float_noise(value: float, expected: in
     from app.modules.proxy.helpers import _percent_to_int
 
     assert _percent_to_int(value) == expected
+
+
+def test_codex_usage_window_snapshot_truncates_without_float_noise() -> None:
+    from app.modules.proxy.schemas import V1UsageLimitResponse
+
+    limit = V1UsageLimitResponse(
+        limit_type="credits",
+        limit_window="5h",
+        max_value=900,
+        current_value=261,
+        remaining_value=639,
+        model_filter=None,
+        reset_at="2030-01-01T00:00:00Z",
+        source="aggregate",
+    )
+
+    snapshot = proxy_api_module._codex_usage_window_snapshot(limit)
+
+    assert snapshot is not None and snapshot.used_percent == 29

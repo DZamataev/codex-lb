@@ -332,7 +332,7 @@ def _account_to_summary(
     ):
         primary_remaining_percent = 0.0
         remaining_credits_primary = 0.0 if capacity_primary is not None else None
-        reset_at_primary = reset_at_secondary
+        reset_at_primary = reset_at_secondary or reset_at_primary
         window_minutes_primary = effective_primary_usage.window_minutes
 
     return AccountSummary(

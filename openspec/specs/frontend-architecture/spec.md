@@ -2414,7 +2414,7 @@ Dashboard API and static-asset responses MUST be served gzip-compressed when the
 
 ### Requirement: Account quota displays hide expired windows
 
-Account summary payloads SHALL present the primary (short) quota window as absent — null remaining percentage, remaining credits, reset timestamp, and window duration — when its last usage sample has an elapsed `reset_at`, instead of freezing the stale sample. Accounts without any primary sample SHALL NOT display an optimistic 100% primary remaining default. Long (weekly/monthly) window displays keep the raw samples: their consumers advance elapsed resets by design (weekly credit pace) and upstream still reports them, so staleness is transient. Displayed account status SHALL apply the same expired-window treatment routing applies before deriving the badge: an elapsed primary sample is a reset window, not exhaustion evidence, so a frozen ≥100% sample MUST NOT surface a rate-limited badge that the selector would never apply.
+Account summary payloads SHALL present the primary (short) quota window as absent — null remaining percentage, remaining credits, reset timestamp, and window duration — when its last usage sample has an elapsed `reset_at`, instead of freezing the stale sample, unless the account's weekly window is exhausted (see `account-quota-presentation`: Weekly exhaustion leaves no 5h quota). Accounts without any primary sample SHALL NOT display an optimistic 100% primary remaining default. Long (weekly/monthly) window displays keep the raw samples: their consumers advance elapsed resets by design (weekly credit pace) and upstream still reports them, so staleness is transient. Displayed account status SHALL apply the same expired-window treatment routing applies before deriving the badge: an elapsed primary sample is a reset window, not exhaustion evidence, so a frozen ≥100% sample MUST NOT surface a rate-limited badge that the selector would never apply.
 
 #### Scenario: Expired 5h sample displays as absent
 
@@ -2439,6 +2439,14 @@ Account summary payloads SHALL present the primary (short) quota window as absen
 
 - **WHEN** an account's primary sample has an unexpired `reset_at`
 - **THEN** the summary displays its used/remaining percentages, reset, and duration unchanged
+
+#### Scenario: Expired 5h sample under an exhausted weekly window shows no 5h capacity
+
+- **GIVEN** an account's last primary sample has an elapsed `reset_at`
+- **AND** its weekly window is 100 % used with a future reset and no usable credit override
+- **WHEN** account summaries are built
+- **THEN** the primary remaining percentage and remaining credits are 0
+- **AND** the primary reset is the weekly reset and the primary duration is the sample's window
 
 ### Requirement: Header navigation progressive disclosure
 

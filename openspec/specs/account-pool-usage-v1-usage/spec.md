@@ -76,7 +76,7 @@ The system SHALL store an API key's visible usage sections in a `usage_sections`
 
 ### Requirement: /v1/usage pooled 5h figures count weekly-exhausted accounts as used
 
-`account_pool_usage.primary` and the aggregate `5h` entry of `upstream_limits` MUST count an account whose weekly window is exhausted, unexpired and without a usable credit override as 100 % 5h used, with its weekly reset as its 5h reset. Secondary figures MUST stay unchanged.
+`account_pool_usage.primary` and the aggregate `5h` entry of `upstream_limits` MUST count an account whose weekly window is exhausted, unexpired and without a usable credit override as 100 % 5h used, with its weekly reset as its 5h reset (its own 5h reset when the weekly reset is unknown). Secondary figures MUST stay unchanged.
 
 #### Scenario: Pool whose only 5h capacity sits on weekly-exhausted accounts
 

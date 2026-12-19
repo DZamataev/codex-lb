@@ -317,6 +317,7 @@ from app.modules.proxy.helpers import (
     _apply_error_metadata,
     _openai_error_param,
     _parse_openai_error,
+    _percent_to_int,
     _plan_type_for_accounts,
     _rate_limit_details,
 )
@@ -2661,7 +2662,7 @@ def _codex_usage_window_snapshot(limit: V1UsageLimitResponse | None) -> RateLimi
     reset_at = datetime.fromisoformat(limit.reset_at.replace("Z", "+00:00"))
     reset_epoch = int(reset_at.timestamp())
     now_epoch = int(time.time())
-    used_percent = max(0, min(100, int((limit.current_value / limit.max_value) * 100)))
+    used_percent = _percent_to_int((limit.current_value / limit.max_value) * 100)
     window_seconds = {"5h": 18000, "daily": 86400, "7d": 604800, "weekly": 604800, "monthly": 2592000}.get(
         limit.limit_window
     )

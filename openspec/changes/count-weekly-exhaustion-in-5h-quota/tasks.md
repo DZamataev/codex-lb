@@ -9,7 +9,8 @@
 - [x] 2.2 Apply it to the `/v1/usage` aggregate limits and pooled credits (also the API-key path of the Codex usage routes and the API-key list).
 - [x] 2.3 Apply it to the dashboard overview summary and windows and to the usage summary and window.
 - [x] 2.4 Show 0 % 5h remaining and the weekly reset on the per-account summary.
-- [x] 2.5 Stop float noise from lowering Codex-shaped whole percents.
+- [x] 2.5 Stop float noise from lowering Codex-shaped whole percents, including the API-key Codex usage windows.
+- [x] 2.6 Record the elapsed-5h exception in `frontend-architecture` (Account quota displays hide expired windows).
 
 ## 3. Verification
 

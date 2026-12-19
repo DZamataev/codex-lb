@@ -355,7 +355,8 @@ def apply_weekly_exhaustion_to_primary_rows(
             credit_override=_latest_credit_override(row, secondary_row),
             now_epoch=now_epoch,
         ):
-            row = replace(row, used_percent=100.0, reset_at=secondary_row.reset_at)
+            # An unknown weekly reset keeps the 5h reset so the window stays reportable.
+            row = replace(row, used_percent=100.0, reset_at=secondary_row.reset_at or row.reset_at)
         effective.append(row)
     return effective
 

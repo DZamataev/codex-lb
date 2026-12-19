@@ -285,3 +285,21 @@ class TestComputePooledCredits:
 
         assert result.remaining_percent_primary == pytest.approx(0.0)
         assert result.remaining_percent_secondary == pytest.approx(0.0)
+
+
+def test_weekly_exhausted_account_without_a_5h_sample_adds_no_free_5h_capacity() -> None:
+    acc_a = _make_account("acc-a", "plus")
+    acc_b = _make_account("acc-b", "plus")
+
+    result = _compute_pooled_credits(
+        assigned_account_ids=[],
+        all_accounts=[acc_a, acc_b],
+        primary_usage={"acc-a": _make_usage("acc-a", "primary", 40.0)},
+        secondary_usage={
+            "acc-a": _make_usage("acc-a", "secondary", 10.0, window_minutes=10080),
+            "acc-b": _make_usage("acc-b", "secondary", 100.0, window_minutes=10080),
+        },
+    )
+
+    # acc-b's seeded 5h row counts as fully used, not as 225 free credits: (40 + 100) / 2 used.
+    assert result.remaining_percent_primary == pytest.approx(30.0)

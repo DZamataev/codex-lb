@@ -602,3 +602,13 @@ def test_weekly_exhaustion_blocks_5h_only_while_weekly_is_live_and_uncredited():
         "partial": (10.0, now_epoch + 3600),
         "no-weekly": (10.0, now_epoch + 3600),
     }
+
+
+def test_weekly_exhaustion_with_unknown_weekly_reset_keeps_the_5h_reset():
+    now_epoch = 1_800_000_000
+    primary = [UsageWindowRow(account_id="a", used_percent=0.0, reset_at=now_epoch + 3600, window_minutes=300)]
+    secondary = [UsageWindowRow(account_id="a", used_percent=100.0, reset_at=None, window_minutes=10080)]
+
+    (row,) = apply_weekly_exhaustion_to_primary_rows(primary, secondary, now_epoch=now_epoch)
+
+    assert (row.used_percent, row.reset_at) == (100.0, now_epoch + 3600)

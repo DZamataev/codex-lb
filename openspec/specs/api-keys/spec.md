@@ -2077,7 +2077,7 @@ rules MUST remain unchanged.
 
 ### Requirement: Codex-shaped pool 5h window counts weekly-exhausted accounts as used
 
-The pooled 5h window of `GET /backend-api/wham/usage`, `GET /api/codex/usage` (pool and API-key paths), `x-codex-primary-*` headers and relayed `codex.rate_limits` events MUST count an account whose weekly window is exhausted, unexpired and without a usable credit override as 100 % used, with its weekly reset as its 5h reset. Whole percents MUST truncate the value rounded to six decimals.
+The pooled 5h window of `GET /backend-api/wham/usage`, `GET /api/codex/usage` (pool and API-key paths), `x-codex-primary-*` headers and relayed `codex.rate_limits` events MUST count an account whose weekly window is exhausted, unexpired and without a usable credit override as 100 % used, with its weekly reset as its 5h reset (its own 5h reset when the weekly reset is unknown). Whole percents MUST truncate the value rounded to six decimals.
 
 #### Scenario: Weekly-exhausted accounts leave no pooled 5h capacity
 

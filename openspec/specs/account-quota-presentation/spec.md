@@ -104,7 +104,7 @@ Poll and live ingestion MUST classify a lone 40320–46080 minute primary quota 
 
 ### Requirement: Weekly exhaustion leaves no 5h quota
 
-For a ChatGPT account whose weekly window is exhausted, unexpired and without a usable credit override, the account summary MUST report 0 % 5h remaining, 0 5h remaining credits and the weekly reset as its 5h reset. The dashboard overview and usage summaries MUST count that account's 5h window as fully used. Weekly figures MUST stay unchanged.
+For a ChatGPT account whose weekly window is exhausted, unexpired and without a usable credit override, the account summary MUST report 0 % 5h remaining, 0 5h remaining credits and the weekly reset as its 5h reset (its live 5h reset when the weekly reset is unknown). The dashboard overview and usage summaries MUST count that account's 5h window as fully used. Weekly figures MUST stay unchanged.
 
 #### Scenario: Quota-exceeded account card shows no 5h capacity
 
