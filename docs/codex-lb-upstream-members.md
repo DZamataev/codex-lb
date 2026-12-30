@@ -35,7 +35,7 @@ Each worker fetches its own copy. The card warns when this worker has no list ye
 empty, or its last successful fetch was more than an hour ago. The warning includes the last
 failed check if available and appears alongside any hold. A failed refresh leaves an unexpired
 list usable unless the member is held. Replacing the key starts with no list or error for the new key.
-See the [member discovery contract](../openspec/changes/fix-member-failover/specs/model-catalog-compat/spec.md).
+See the [member discovery contract](https://github.com/DZamataev/codex-lb/blob/develop/openspec/changes/fix-member-failover/specs/model-catalog-compat/spec.md).
 
 ## Quota and pool totals
 
@@ -57,17 +57,17 @@ A member is never deactivated. Instead it is put on a temporary **hold**, shown 
 | No capacity upstream | The member had no accounts available | After 60 s (never shortens a key-limit hold) |
 | Key limit reached | A request or model list check reports a key-limit 429, or a usage check finds an exhausted key limit | At the latest applicable reset within 35 days, otherwise after 60 seconds; earlier if a recheck finds the limit raised (see below) |
 
-The [usage check](../openspec/changes/fix-member-failover/specs/usage-refresh-policy/spec.md) reads
+The [usage check](https://github.com/DZamataev/codex-lb/blob/develop/openspec/changes/fix-member-failover/specs/usage-refresh-policy/spec.md) reads
 limits that apply to the entire key. For example, a weekly spending limit can block the key while
 the card still shows plenty of credits. Only credits count toward the displayed capacity.
 Usage checks pause during capacity holds and during key-limit holds set by a request or a model
 list check. A key-limit hold set by a usage check is
-[rechecked every 30 minutes](../openspec/changes/recheck-member-key-limit-holds/specs/usage-refresh-policy/spec.md)
+[rechecked every 30 minutes](https://github.com/DZamataev/codex-lb/blob/develop/openspec/changes/recheck-member-key-limit-holds/specs/usage-refresh-policy/spec.md)
 (and once after a restart), so when the other instance raises your key's limit the member returns
 within that time. The hold ends when all applicable limits report positive remaining values;
 missing values leave it in place. To end any key-limit hold at once, press **Edit codex-lb upstream**
 and save the same API key again. A 401 or 403 during model discovery also starts an API key
-rejection hold. See the [member hold and card contract](../openspec/changes/fix-member-failover/specs/upstream-pool-members/spec.md).
+rejection hold. See the [member hold and card contract](https://github.com/DZamataev/codex-lb/blob/develop/openspec/changes/fix-member-failover/specs/upstream-pool-members/spec.md).
 
 **Awaiting check** means the hold time has passed and the member waits for its next usage check. A held member is
 never selected, and **Test account** on it answers `member_on_hold`.
@@ -92,7 +92,7 @@ failure. A full resend of a held member's conversation without that reference go
 account. Each such decision is logged once as an `http_bridge_event` (`owner_retire_skipped` or
 `owner_retired_on_request` with its reason). A member's HTTP bridge session is reused for the next
 turn only while the member's model list still includes the model. See the
-[routing contract](../openspec/changes/fix-member-failover/specs/account-routing/spec.md).
+[routing contract](https://github.com/DZamataev/codex-lb/blob/develop/openspec/changes/fix-member-failover/specs/account-routing/spec.md).
 
 ## Auto-preserve on errors
 
