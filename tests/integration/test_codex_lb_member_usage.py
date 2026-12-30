@@ -285,6 +285,117 @@ async def test_exhausted_own_daily_limit_places_a_key_limit_hold_until_its_reset
     assert hold.until == int(datetime.fromisoformat(daily["reset_at"]).timestamp())
 
 
+_RECHECK = codex_lb_usage.KEY_LIMIT_RECHECK_SECONDS
+
+
+@pytest.fixture
+def poll_clock(monkeypatch) -> SimpleNamespace:
+    """The poll's monotonic clock, starting in a process that has not polled yet."""
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        codex_lb_usage, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock.now), raising=True
+    )
+    monkeypatch.setattr(codex_lb_usage, "_last_poll_started", {})
+    return clock
+
+
+async def _refresh_through_updater() -> None:
+    """The scheduler's entry point, past its own freshness gate."""
+    updater_module._last_successful_refresh.clear()
+    await updater_module.build_background_usage_updater().force_refresh_result(await _load_member())
+
+
+@pytest.mark.asyncio
+async def test_a_raised_key_limit_frees_the_member_at_the_next_recheck(db_setup, member_usage, poll_clock):
+    await _seed(_member())
+    member_usage.append((200, _own(0)))
+    await _refresh_through_updater()
+    held = member_hold(await _load_member())
+    assert held is not None and held.reason is MemberHoldReason.KEY_LIMIT
+
+    # Before the interval nothing is requested, whatever the member would answer.
+    member_usage.append((200, _own(0)))
+    poll_clock.now += _RECHECK - 1
+    await _refresh_through_updater()
+    assert len(member_usage) == 1
+
+    # Still exhausted: the hold is unchanged and the interval starts again.
+    poll_clock.now += 1
+    await _refresh_through_updater()
+    assert member_usage == []
+    assert member_hold(await _load_member()) == held
+    member_usage.append((200, _own(900)))
+    poll_clock.now += _RECHECK - 1
+    await _refresh_through_updater()
+    assert len(member_usage) == 1
+
+    poll_clock.now += 1
+    await _refresh_through_updater()
+    assert member_usage == []
+    assert member_hold(await _load_member()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_recheck_keeps_the_hold_and_waits_a_full_interval(db_setup, member_usage, poll_clock):
+    await _seed(_member())
+    member_usage.append((200, _own(0)))
+    await refresh_member_usage(_MEMBER_ID)
+    held = member_hold(await _load_member())
+
+    member_usage.extend([(502, None), (200, _own(900))])
+    poll_clock.now += _RECHECK
+    await refresh_member_usage(_MEMBER_ID)
+    await refresh_member_usage(_MEMBER_ID)
+    assert len(member_usage) == 1
+    assert member_hold(await _load_member()) == held
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_process_rechecks_a_poll_written_key_limit_at_once(db_setup, member_usage, poll_clock):
+    await _seed(_member())
+    member_usage.append((200, _own(0)))
+    await refresh_member_usage(_MEMBER_ID)
+
+    codex_lb_usage._last_poll_started.clear()
+    member_usage.append((200, _own(900)))
+    await refresh_member_usage(_MEMBER_ID)
+    assert member_hold(await _load_member()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_key_limit_recheck_places_an_auth_hold(db_setup, member_usage, poll_clock):
+    await _seed(_member())
+    member_usage.extend([(200, _own(0)), (401, None)])
+    await refresh_member_usage(_MEMBER_ID)
+    poll_clock.now += _RECHECK
+    await refresh_member_usage(_MEMBER_ID)
+    hold = member_hold(await _load_member())
+    assert hold is not None and hold.reason is MemberHoldReason.AUTH and hold.level == 1
+
+
+@pytest.mark.asyncio
+async def test_a_request_confirmed_key_limit_is_never_rechecked(db_setup, member_usage, poll_clock):
+    await _seed(_member())
+    member_usage.append((200, _own(0)))
+    await refresh_member_usage(_MEMBER_ID)
+    polled = member_hold(await _load_member())
+    assert polled is not None and polled.until is not None
+    assert await apply_member_hold(
+        _MEMBER_ID,
+        generation=0,
+        hold_version=polled.version,
+        reason=MemberHoldReason.KEY_LIMIT,
+        until=polled.until,
+    )
+
+    member_usage.append((200, _own(900)))
+    poll_clock.now += _RECHECK * 10
+    await refresh_member_usage(_MEMBER_ID)
+    assert len(member_usage) == 1
+    hold = member_hold(await _load_member())
+    assert hold is not None and hold.reason is MemberHoldReason.KEY_LIMIT
+
+
 @pytest.mark.asyncio
 async def test_auth_hold_lifecycle_through_the_poll(db_setup, member_usage):
     await _seed(_member())

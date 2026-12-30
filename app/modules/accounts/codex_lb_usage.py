@@ -6,7 +6,9 @@ the member origin and never calls the ChatGPT usage client with a member key.
 
 The poll also drives the member hold: it is the recovery check of an expired
 ``auth`` hold (success clears it, 401/403 escalates it), and an exhausted own
-key limit places a ``key_limit`` hold until its bounded reset.
+key limit places a ``key_limit`` hold until its bounded reset. A hold the poll
+placed is rechecked every ``KEY_LIMIT_RECHECK_SECONDS``, so a limit raised by the
+member's operator frees the member before that reset.
 """
 
 from __future__ import annotations
@@ -53,6 +55,10 @@ _WINDOW_MINUTES: Final = {"primary": 300, "secondary": 10080}
 _OWN_SOURCE: Final = "api_key_limit"
 _AGGREGATE_SOURCE: Final = "aggregate"
 _POLL_WINDOWS: Final = ("primary", "secondary")
+KEY_LIMIT_RECHECK_SECONDS: Final = 1800
+
+# Monotonic start of each member's last poll in this process; a restart allows one immediate recheck.
+_last_poll_started: dict[str, float] = {}
 
 
 # A member the poll may contact: not paused, deactivated or being deleted (a delete wipes the key first).
@@ -94,13 +100,21 @@ async def refresh_member_usage(account_id: str) -> MemberPollResult:
         generation = member.upstream_key_generation
         hold_version = member.member_hold_version
         hold = member_hold(member)
+        poll_wrote_hold = hold is not None and hold.version == member.member_hold_poll_version
         key = TokenEncryptor().decrypt(member.access_token_encrypted)
 
     now = time.time()
-    if hold is not None and hold.is_active(now) and not hold.awaiting_check(now):
-        # No request to a held member before its deadline; an expired credential hold
-        # is admitted to exactly this poll as its recovery check.
-        return MemberPollResult(usage_written=False, fetch_succeeded=False)
+    key_limit_recheck = hold is not None and hold.is_active(now) and not hold.awaiting_check(now)
+    if hold is not None and key_limit_recheck:
+        # No request to a held member before its deadline, with two exceptions: an expired credential
+        # hold is admitted to exactly this poll as its recovery check, and a key limit an earlier poll
+        # wrote is rechecked at a slow cadence (only such a hold may be cleared by a positive poll).
+        last_poll = _last_poll_started.get(account_id)
+        recheck_due = last_poll is None or time.monotonic() - last_poll >= KEY_LIMIT_RECHECK_SECONDS
+        if not (hold.reason is MemberHoldReason.KEY_LIMIT and poll_wrote_hold and recheck_due):
+            return MemberPollResult(usage_written=False, fetch_succeeded=False)
+    # Claimed before the request, so concurrent refreshes and failed polls share one attempt.
+    _last_poll_started[account_id] = time.monotonic()
     recovery_check = hold is not None and hold.awaiting_check(now)
 
     fetch_started_at = utcnow()
@@ -127,6 +141,8 @@ async def refresh_member_usage(account_id: str) -> MemberPollResult:
         recorded_at=fetch_started_at,
         hold_effect=_snapshot_hold_effect(payload, now=now, hold_version=hold_version, recovery=recovery_check),
     )
+    if key_limit_recheck:
+        logger.info("codex-lb member key limit rechecked account_id=%s stored=%s", account_id, stored.value)
     if stored is _Stored.KEY_REPLACED:
         # The key was replaced while the poll ran: its result belongs to the old key.
         return MemberPollResult(usage_written=False, fetch_succeeded=False)

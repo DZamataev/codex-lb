@@ -55,14 +55,18 @@ A member is never deactivated. Instead it is put on a temporary **hold**, shown 
 |---|---|---|
 | API key rejected | The member answered 401/403 | After 60 s the next usage check runs; a success clears it, a failure extends it to 120 s, 300 s, 600 s, then 1800 s |
 | No capacity upstream | The member had no accounts available | After 60 s (never shortens a key-limit hold) |
-| Key limit reached | A request or model list check reports a key-limit 429, or a usage check finds an exhausted key limit | At the latest applicable reset within 35 days, otherwise after 60 seconds |
+| Key limit reached | A request or model list check reports a key-limit 429, or a usage check finds an exhausted key limit | At the latest applicable reset within 35 days, otherwise after 60 seconds; earlier if a recheck finds the limit raised (see below) |
 
 The [usage check](../openspec/changes/fix-member-failover/specs/usage-refresh-policy/spec.md) reads
 limits that apply to the entire key. For example, a weekly spending limit can block the key while
 the card still shows plenty of credits. Only credits count toward the displayed capacity.
-Usage checks pause during capacity and key-limit holds. A newer check already in flight can
-clear a hold set by an earlier poll when all applicable limits report positive remaining values.
-Missing values leave the hold in place. A 401 or 403 during model discovery also starts an API key
+Usage checks pause during capacity holds and during key-limit holds set by a request or a model
+list check. A key-limit hold set by a usage check is
+[rechecked every 30 minutes](../openspec/changes/recheck-member-key-limit-holds/specs/usage-refresh-policy/spec.md)
+(and once after a restart), so when the other instance raises your key's limit the member returns
+within that time. The hold ends when all applicable limits report positive remaining values;
+missing values leave it in place. To end any key-limit hold at once, press **Edit codex-lb upstream**
+and save the same API key again. A 401 or 403 during model discovery also starts an API key
 rejection hold. See the [member hold and card contract](../openspec/changes/fix-member-failover/specs/upstream-pool-members/spec.md).
 
 **Awaiting check** means the hold time has passed and the member waits for its next usage check. A held member is

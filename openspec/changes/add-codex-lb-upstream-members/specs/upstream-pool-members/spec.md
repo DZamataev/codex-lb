@@ -159,11 +159,11 @@ member MUST be ignored.
 
 ### Requirement: Held members are never selected
 
-A member is held while its hold is active: an `auth` hold stays active until cleared by the usage poll; a
-`no_capacity` or `key_limit` hold is active while `member_hold_until > now`. A held member MUST be excluded as a
-hard routing block that neither the error-backoff nor the overload fallback can re-admit. The manual completion
-probe and every direct sender MUST refuse a held member with `409 member_on_hold`, except the authorized recovery
-usage poll admitted at or after `member_hold_until`.
+A member is held while its hold is active: an `auth` hold until the usage poll clears it, a `no_capacity` or
+`key_limit` hold while `member_hold_until > now`. A held member MUST be excluded as a hard routing block that
+neither the error-backoff nor the overload fallback can re-admit. The manual completion probe and every direct
+sender MUST refuse it with `409 member_on_hold`, except a usage poll admitted at or after `member_hold_until` or
+as a key-limit recheck.
 
 #### Scenario: Sole held member
 

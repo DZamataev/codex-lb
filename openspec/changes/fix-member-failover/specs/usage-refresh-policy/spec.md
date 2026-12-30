@@ -16,7 +16,8 @@ key-limit hold. Missing or invalid values without exhaustion MUST leave it uncha
 ### Requirement: Concurrent member observations preserve hold ownership
 
 Poll windows and holds MUST commit together in poll start order, discarding superseded snapshots.
-A positive poll MUST NOT clear a request or catalog hold. Active capacity holds MUST prevent new polls.
+A positive poll MUST NOT clear a request or catalog hold. Active capacity holds MUST prevent new polls,
+except the recheck of a poll-originated key-limit hold (`recheck-member-key-limit-holds`).
 
 #### Scenario: Two polls race a request
 
